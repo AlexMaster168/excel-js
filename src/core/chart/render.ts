@@ -5,7 +5,26 @@ import type {ChartType} from '@/redux/types'
 
 export interface ChartData {
   labels: string[]
+  /** Значения первой серии (для круговой — единственной). */
   values: number[]
+  /** Все серии, если их больше одной. */
+  series?: Array<{name: string; values: number[]}>
+}
+
+function seriesOf(data: ChartData): Array<{name: string; values: number[]}> {
+  return data.series && data.series.length > 1 ? data.series : [{name: '', values: data.values}]
+}
+
+/** Легенда сверху для нескольких серий. */
+function legend(series: Array<{name: string}>): string {
+  let x = PAD.left
+  return series.map((s, i) => {
+    const label = s.name.length > 14 ? s.name.slice(0, 13) + '…' : s.name
+    const out = `<rect x="${x}" y="4" width="8" height="8" rx="1" fill="${PALETTE[i % PALETTE.length]}"/>` +
+      `<text x="${x + 11}" y="11.5" font-size="9" fill="#495057">${escapeText(label)}</text>`
+    x += 20 + label.length * 5
+    return out
+  }).join('')
 }
 
 const PALETTE = [
@@ -41,12 +60,13 @@ const W = 360
 const H = 220
 const PAD = {top: 16, right: 14, bottom: 26, left: 40}
 
-function plotBox() {
+function plotBox(withLegend = false) {
+  const top = PAD.top + (withLegend ? 8 : 0)
   return {
     x: PAD.left,
-    y: PAD.top,
+    y: top,
     w: W - PAD.left - PAD.right,
-    h: H - PAD.top - PAD.bottom
+    h: H - top - PAD.bottom
   }
 }
 
@@ -93,44 +113,55 @@ function xLabels(
 }
 
 function renderBar(data: ChartData): string {
-  const box = plotBox()
+  const series = seriesOf(data)
+  const multi = series.length > 1
+  const box = plotBox(multi)
   const n = data.values.length
-  const max = Math.max(1, ...data.values.map(v => (v > 0 ? v : 0)))
+  const max = Math.max(1, ...series.flatMap(s => s.values.map(v => (v > 0 ? v : 0))))
   const slot = box.w / n
-  const barW = Math.max(2, slot * 0.7)
-  const bars = data.values
+  // столбцы серий стоят рядом внутри категории
+  const groupW = Math.max(2, slot * (multi ? 0.8 : 0.7))
+  const barW = Math.max(1, groupW / series.length)
+  const bars = series.map((s, k) => s.values
       .map((v, i) => {
         const h = (Math.max(0, v) / max) * box.h
-        const x = box.x + slot * i + (slot - barW) / 2
+        const x = box.x + slot * i + (slot - groupW) / 2 + barW * k
         const y = box.y + box.h - h
-        const color = PALETTE[i % PALETTE.length]
-        return `<rect x="${r2(x)}" y="${r2(y)}" width="${r2(barW)}"
+        const color = PALETTE[(multi ? k : i) % PALETTE.length]
+        const name = multi ? `${s.name}, ` : ''
+        return `<rect x="${r2(x)}" y="${r2(y)}" width="${r2(Math.max(1, barW - (multi ? 1 : 0)))}"
           height="${r2(h)}" fill="${color}" rx="2">
-          <title>${escapeText(data.labels[i] || '')}: ${v}</title></rect>`
+          <title>${escapeText(name + (data.labels[i] || ''))}: ${v}</title></rect>`
       })
-      .join('')
-  return `${axes(box)}${yTicks(box, max)}${bars}` +
+      .join('')).join('')
+  return `${multi ? legend(series) : ''}${axes(box)}${yTicks(box, max)}${bars}` +
     xLabels(box, data.labels, slot, slot / 2)
 }
 
 function renderLine(data: ChartData): string {
-  const box = plotBox()
+  const series = seriesOf(data)
+  const multi = series.length > 1
+  const box = plotBox(multi)
   const n = data.values.length
-  const max = Math.max(1, ...data.values.map(v => (v > 0 ? v : 0)))
+  const max = Math.max(1, ...series.flatMap(s => s.values.map(v => (v > 0 ? v : 0))))
   const step = n > 1 ? box.w / (n - 1) : 0
-  const pts = data.values.map((v, i) => {
-    const x = box.x + step * i
-    const y = box.y + box.h - (Math.max(0, v) / max) * box.h
-    return {x, y, v, i}
-  })
-  const poly = pts.map(p => `${r2(p.x)},${r2(p.y)}`).join(' ')
-  const dots = pts
-      .map(p => `<circle cx="${r2(p.x)}" cy="${r2(p.y)}" r="3"
-        fill="${PALETTE[0]}"><title>${escapeText(data.labels[p.i] || '')}: ${p.v}</title></circle>`)
-      .join('')
-  return `${axes(box)}${yTicks(box, max)}` +
-    `<polyline points="${poly}" fill="none" stroke="${PALETTE[0]}"
-      stroke-width="2" stroke-linejoin="round"/>${dots}` +
+  const lines = series.map((s, k) => {
+    const color = PALETTE[k % PALETTE.length]
+    const pts = s.values.map((v, i) => {
+      const x = box.x + step * i
+      const y = box.y + box.h - (Math.max(0, v) / max) * box.h
+      return {x, y, v, i}
+    })
+    const poly = pts.map(p => `${r2(p.x)},${r2(p.y)}`).join(' ')
+    const name = multi ? `${s.name}, ` : ''
+    const dots = pts
+        .map(p => `<circle cx="${r2(p.x)}" cy="${r2(p.y)}" r="3"
+          fill="${color}"><title>${escapeText(name + (data.labels[p.i] || ''))}: ${p.v}</title></circle>`)
+        .join('')
+    return `<polyline points="${poly}" fill="none" stroke="${color}"
+      stroke-width="2" stroke-linejoin="round"/>${dots}`
+  }).join('')
+  return `${multi ? legend(series) : ''}${axes(box)}${yTicks(box, max)}${lines}` +
     xLabels(box, data.labels, step, 0)
 }
 

@@ -7,13 +7,23 @@ import {translateFormula} from '@core/formula/refShift'
 import {FormulaError, compareValues, rawToValue, toBoolean, toText} from '@core/formula/values'
 import type {CellValue} from '@core/formula/values'
 import type {SheetDisplay} from '@core/format/display'
+import {defaultThresholds, ICON_SETS} from '@core/format/icons'
+import type {IconSetName} from '@core/format/icons'
 import type {CFRule, CFStyle, CompareOperator, ConditionalFormat, CellRange} from '@/redux/types'
 
 export interface CFResult {
   style?: CFStyle
-  /** Гистограмма: доля 0..1 и цвет. */
-  bar?: {pct: number; color: string}
+  /**
+   * Гистограмма: полоса от from до to (доли ширины 0..1). axis — положение оси,
+   * если в диапазоне есть отрицательные числа.
+   */
+  bar?: {from: number; to: number; color: string; negative?: boolean; axis?: number}
+  /** Значок набора; hideValue — показывать только значок. */
+  icon?: {set: IconSetName; index: number; hideValue?: boolean}
 }
+
+/** Цвет отрицательной гистограммы по умолчанию (как в Excel). */
+export const NEGATIVE_BAR = '#FF0000'
 
 interface CFSheet {
   condFormats?: ConditionalFormat[]
@@ -171,6 +181,39 @@ export class CondFormatter {
     return s[lo] + (s[hi] - s[lo]) * (x - lo)
   }
 
+  /** Полоса гистограммы: от нуля, а при отрицательных числах — от оси. */
+  private bar(st: Stats, v: number, color: string, negative?: string): NonNullable<CFResult['bar']> {
+    const MIN_LEN = 0.02
+    if (st.min >= 0) {
+      const len = st.max > 0 ? v / st.max : 1
+      return {from: 0, to: Math.max(MIN_LEN, Math.min(1, len)), color}
+    }
+    if (st.max <= 0) {
+      // всё отрицательное: ось справа, полосы растут влево
+      const len = st.min < 0 ? v / st.min : 1
+      return {from: 1 - Math.max(MIN_LEN, Math.min(1, len)), to: 1, color: negative || NEGATIVE_BAR, negative: true, axis: 1}
+    }
+    const span = st.max - st.min
+    const axis = -st.min / span
+    if (v >= 0) return {from: axis, to: Math.min(1, axis + Math.max(MIN_LEN, v / span)), color, axis}
+    return {from: Math.max(0, axis - Math.max(MIN_LEN, -v / span)), to: axis, color: negative || NEGATIVE_BAR, negative: true, axis}
+  }
+
+  /** Номер значка: последний порог, который значение достигает. */
+  private iconIndex(st: Stats, v: number, rule: Extract<CFRule, {type: 'iconSet'}>): number {
+    const count = ICON_SETS[rule.set].length
+    const th = rule.thresholds && rule.thresholds.length === count - 1 ? rule.thresholds : defaultThresholds(count)
+    const kind = rule.kind || 'percent'
+    let index = 0
+    th.forEach((t, i) => {
+      const limit = kind === 'number' ? t
+        : kind === 'percentile' ? this.percentile(st, t / 100)
+        : st.min + (st.max - st.min) * t / 100
+      if (v >= limit) index = i + 1
+    })
+    return rule.reverse ? count - 1 - index : index
+  }
+
   /** Срабатывает ли правило-подсветка для ячейки. */
   private matches(cf: ConditionalFormat, rule: CFRule, r: number, c: number, v: CellValue): boolean {
     switch (rule.type) {
@@ -267,12 +310,14 @@ export class CondFormatter {
       }
       if (rule.type === 'dataBar') {
         if (typeof v !== 'number' || out?.bar) continue
-        const st = this.statsOf(cf)
-        const lo = Math.min(0, st.min)
-        const hi = Math.max(0, st.max)
-        const pct = hi === lo ? 1 : (v - lo) / (hi - lo)
         const prev: CFResult = out || {}
-        out = {...prev, bar: {pct: Math.max(0.02, Math.min(1, pct)), color: rule.color}}
+        out = {...prev, bar: this.bar(this.statsOf(cf), v, rule.color, rule.negativeColor)}
+        continue
+      }
+      if (rule.type === 'iconSet') {
+        if (typeof v !== 'number' || out?.icon) continue
+        const prev: CFResult = out || {}
+        out = {...prev, icon: {set: rule.set, index: this.iconIndex(this.statsOf(cf), v, rule), hideValue: rule.showValue === false}}
         continue
       }
       if (!this.matches(cf, rule, r, c, v)) continue

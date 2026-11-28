@@ -1,3 +1,4 @@
+import type {IconSetName} from '@core/format/icons'
 // Константы типов экшенов. `as const`-литералы дают точные типы для discriminated union.
 export const TABLE_RESIZE = 'TABLE_RESIZE'
 export const CHANGE_TEXT = 'CHANGE_TEXT'
@@ -163,7 +164,13 @@ export type CFRule =
   | {type: 'blanks'; not?: boolean; style: CFStyle}
   | {type: 'expression'; formula: string; style: CFStyle}
   | {type: 'colorScale'; colors: string[]}
-  | {type: 'dataBar'; color: string}
+  /** Гистограмма; отрицательные значения рисуются negativeColor влево от оси. */
+  | {type: 'dataBar'; color: string; negativeColor?: string}
+  /**
+   * Набор значков: значок i, если значение ≥ порога i (пороги — проценты диапазона,
+   * процентили или числа). reverse — порядок значков наоборот, showValue: false — только значок.
+   */
+  | {type: 'iconSet'; set: IconSetName; thresholds?: number[]; kind?: 'percent' | 'percentile' | 'number'; reverse?: boolean; showValue?: boolean}
 
 /** Правило условного форматирования на диапазоне (выше в списке — приоритетнее). */
 export interface ConditionalFormat {
@@ -172,9 +179,24 @@ export interface ConditionalFormat {
   rule: CFRule
 }
 
-/** Отбор по столбцу автофильтра: допустимые показанные значения ('' — пустые). */
+/** Условие пользовательского фильтра («больше 100», «начинается с А»). */
+export type FilterOperator =
+  | 'equal' | 'notEqual' | 'greaterThan' | 'greaterThanOrEqual' | 'lessThan' | 'lessThanOrEqual'
+  | 'beginsWith' | 'notBeginsWith' | 'endsWith' | 'notEndsWith' | 'contains' | 'notContains'
+
+export interface FilterCondition {
+  op: FilterOperator
+  /** Значение как его ввели (число, дата или текст; * и ? — подстановочные знаки). */
+  value: string
+}
+
+/**
+ * Отбор по столбцу автофильтра: либо список допустимых показанных значений
+ * ('' — пустые), либо одно-два условия через И/ИЛИ.
+ */
 export interface ColumnFilter {
-  values: string[]
+  values?: string[]
+  custom?: {and: boolean; items: FilterCondition[]}
 }
 
 export interface AutoFilter {

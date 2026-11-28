@@ -49,16 +49,35 @@ export function demoDocument() {
   s['8:4'] = {...s['8:4'], numFmt: money}
   s['8:6'] = {...s['8:6'], numFmt: '0%'}
   sales.tables.push({id: 'demo-table', name: t('demo.tableName'), range: {r1: 1, c1: 0, r2: 7, c2: 6}})
-  sales.charts.push({id: 'demo-chart', type: 'bar', title: t('demo.chartTitle'), range: {r1: 2, c1: 0, r2: 7, c2: 0}, x: 870, y: 50})
-  sales.colState = {0: 170, 1: 120, 2: 110, 3: 80, 4: 120, 5: 100, 6: 80}
+  // план и факт по категориям: отрицательное отклонение, значки, двухсерийный график
+  d['10:0'] = t('demo.planTitle')
+  s['10:0'] = {fontWeight: 'bold', fontSize: '12pt'}
+  ;[t('demo.category'), t('demo.plan'), t('demo.fact'), t('demo.delta'), t('demo.pct')].forEach((h, c) => {
+    d[`11:${c}`] = h
+    s[`11:${c}`] = {fontWeight: 'bold', backgroundColor: '#1F4E79', color: '#FFFFFF'}
+  })
+  ;[[t('demo.c1'), 50000], [t('demo.c2'), 45000], [t('demo.c3'), 34000]].forEach(([cat, plan], i) => {
+    const r = 12 + i
+    const n = r + 1
+    d[`${r}:0`] = cat
+    d[`${r}:1`] = String(plan)
+    d[`${r}:2`] = `=SUMIF(B3:B8,A${n},E3:E8)`
+    d[`${r}:3`] = `=C${n}-B${n}`
+    d[`${r}:4`] = `=C${n}/B${n}`
+    for (const c of [1, 2, 3]) s[`${r}:${c}`] = {numFmt: money}
+    s[`${r}:4`] = {numFmt: '0%'}
+  })
+  sales.charts.push({id: 'demo-chart', type: 'bar', title: t('demo.chartTitle'), range: {r1: 11, c1: 0, r2: 14, c2: 2}, x: 870, y: 50})
+  sales.colState = {0: 170, 1: 120, 2: 110, 3: 110, 4: 120, 5: 100, 6: 80}
   sales.freeze = {rows: 2, cols: 0}
-  // график строится по столбцам A и E: подпись + число
-  sales.charts[0].range = {r1: 2, c1: 0, r2: 7, c2: 4}
   // условное форматирование, примечание, проверка данных, автофильтр
   sales.condFormats = [
     {id: 'demo-cf1', range: {r1: 2, c1: 3, r2: 7, c2: 3}, rule: {type: 'cellIs', operator: 'greaterThan', formula1: '30', style: {backgroundColor: '#C6EFCE', color: '#006100'}}},
     {id: 'demo-cf2', range: {r1: 2, c1: 4, r2: 7, c2: 4}, rule: {type: 'dataBar', color: '#638EC6'}},
-    {id: 'demo-cf3', range: {r1: 2, c1: 6, r2: 7, c2: 6}, rule: {type: 'colorScale', colors: ['#FFFFFF', '#63BE7B']}}
+    {id: 'demo-cf3', range: {r1: 2, c1: 6, r2: 7, c2: 6}, rule: {type: 'colorScale', colors: ['#FFFFFF', '#63BE7B']}},
+    {id: 'demo-cf4', range: {r1: 12, c1: 3, r2: 14, c2: 3}, rule: {type: 'dataBar', color: '#63BE7B', negativeColor: '#FF0000'}},
+    {id: 'demo-cf5', range: {r1: 12, c1: 4, r2: 14, c2: 4}, rule: {type: 'iconSet', set: '3TrafficLights1', kind: 'number', thresholds: [0.95, 1.1]}},
+    {id: 'demo-cf6', range: {r1: 2, c1: 3, r2: 7, c2: 3}, rule: {type: 'iconSet', set: '3Arrows'}}
   ]
   sales.comments = {'2:0': t('demo.note')}
   sales.validations = [{
@@ -103,6 +122,15 @@ export function demoDocument() {
   ss['12:1'] = {numFmt: money}
   sd['13:0'] = t('demo.spill')
   sd['13:1'] = `=SORT(UNIQUE(${q}!B3:B8))`
+  // LET, своя функция LAMBDA через имя и подъём скалярной функции на массив
+  sd['16:0'] = t('demo.let')
+  sd['16:1'] = `=LET(s,SUM(${q}!E3:E8),n,SUM(${q}!D3:D8),s/n)`
+  ss['16:1'] = {numFmt: money}
+  sd['17:0'] = t('demo.lambda')
+  sd['17:1'] = `=${t('demo.nameMarkup')}(B8)`
+  ss['17:1'] = {numFmt: money}
+  sd['18:0'] = t('demo.lift')
+  sd['18:1'] = `=LEN(${q}!A3:A8)`
   sum.colState = {0: 300, 1: 150, 2: 90}
   for (let r = 2; r <= 4; r++) {
     for (let c = 0; c <= 2; c++) {
@@ -118,6 +146,9 @@ export function demoDocument() {
     currentStyles: {},
     activeSheet: 0,
     sheets: [sales, sum],
-    names: [{name: t('demo.nameRevenue'), ref: `${q}!$E$3:$E$8`}]
+    names: [
+      {name: t('demo.nameRevenue'), ref: `${q}!$E$3:$E$8`},
+      {name: t('demo.nameMarkup'), ref: 'LAMBDA(x,x*1.2)'}
+    ]
   }
 }

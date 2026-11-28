@@ -4,7 +4,7 @@
 import {emptySheet} from '@/redux/initialState'
 import {defaultCols, defaultRows} from '@/constants'
 import type {
-  CFRule, CFStyle, CellRange, CellStyles, ChartObject, CompareOperator, DataValidation, NamedRange, SheetState
+  CFRule, CFStyle, CellRange, ColumnFilter, CellStyles, ChartObject, CompareOperator, DataValidation, NamedRange, SheetState
 } from '@/redux/types'
 import {createEvaluator, mayReturnArray} from '@core/formula/evaluator'
 import {parseFormula} from '@core/formula/parser'
@@ -19,6 +19,9 @@ import {fromExcelStyle} from '@core/xlsx/styles'
 import type {DefaultFont, XStyle} from '@core/xlsx/styles'
 import {parseThemeColors, resolveColor} from '@core/xlsx/theme'
 import type {XlsxColor} from '@core/xlsx/theme'
+import {parseCustomFilters} from '@core/format/filter'
+import {ICON_SETS, isIconSet} from '@core/format/icons'
+import type {IconSetName} from '@core/format/icons'
 import {parseChartXml, parseDrawingXml, parseRels, parseSheetRange, resolvePath} from '@core/xlsx/charts'
 import type {ParsedChart, ParsedAnchor} from '@core/xlsx/charts'
 import {loadExcelJS, loadXlsx} from '@core/xlsx/lib'
@@ -74,21 +77,41 @@ function numberToRaw(n: number): string {
 /** Имена книги, известные при импорте (для проверки формул). */
 let knownNames = new Set<string>()
 
-/** Формулу можно оставить живой: все функции и листы известны. */
-function supportedFormula(node: Node, sheetNames: Set<string>, unknown: Set<string>): boolean {
+/**
+ * Формулу можно оставить живой: все функции и листы известны. local — переменные
+ * LET и параметры LAMBDA, видимые в этом месте формулы.
+ */
+function supportedFormula(node: Node, sheetNames: Set<string>, unknown: Set<string>, local: Set<string> = new Set()): boolean {
+  const sub = (n: Node, scope = local) => supportedFormula(n, sheetNames, unknown, scope)
   switch (node.k) {
     case 'ii':
-      return supportedFormula(node.a, sheetNames, unknown)
+      return sub(node.a)
     case 'spill':
       return node.sheet === undefined || sheetNames.has(node.sheet.toLowerCase())
+    case 'invoke':
+      return [node.fn, ...node.args].map(n => sub(n)).every(Boolean)
     case 'call': {
-      let ok = !!FUNCTIONS[node.name]
+      const up = node.name.toUpperCase()
+      let scope = local
+      if (up === 'LET' || up === 'LAMBDA') {
+        // имена-параметры — не ссылки на имена книги
+        scope = new Set(local)
+        let ok = true
+        node.args.forEach((a, i) => {
+          const last = i === node.args.length - 1
+          const isName = up === 'LAMBDA' ? !last : i % 2 === 0 && !last
+          if (isName && a.k === 'name') scope.add(a.name.toUpperCase())
+          else ok = sub(a, scope) && ok
+        })
+        return ok
+      }
+      let ok = !!FUNCTIONS[node.name] || local.has(up) || knownNames.has(up)
       if (!ok) unknown.add(node.name)
-      for (const a of node.args) ok = supportedFormula(a, sheetNames, unknown) && ok
+      for (const a of node.args) ok = sub(a) && ok
       return ok
     }
     case 'name':
-      if (knownNames.has(node.name.toUpperCase())) return true
+      if (local.has(node.name.toUpperCase()) || knownNames.has(node.name.toUpperCase())) return true
       unknown.add(node.name)
       return false
     case 'ref':
@@ -96,11 +119,11 @@ function supportedFormula(node: Node, sheetNames: Set<string>, unknown: Set<stri
       return node.sheet === undefined || sheetNames.has(node.sheet.toLowerCase())
     case 'un':
     case 'pct':
-      return supportedFormula(node.a, sheetNames, unknown)
+      return sub(node.a)
     case 'bin':
-      return supportedFormula(node.a, sheetNames, unknown) && supportedFormula(node.b, sheetNames, unknown)
+      return sub(node.a) && sub(node.b)
     case 'array':
-      return node.rows.every(r => r.every(n => supportedFormula(n, sheetNames, unknown)))
+      return node.rows.every(r => r.every(n => sub(n)))
     default:
       return true
   }
@@ -223,7 +246,9 @@ interface SheetExtras {
   validations: DataValidation[]
   charts: Array<ParsedChart & ParsedAnchor>
   /** Отборы автофильтра: номер столбца внутри диапазона -> значения ('' — пустые). */
-  filters: Map<number, string[]>
+  filters: Map<number, ColumnFilter>
+  /** Цвета отрицательных гистограмм из x14-расширения: диапазон -> цвет. */
+  negativeBars: Map<string, string>
 }
 
 interface ZipExtras {
@@ -277,19 +302,29 @@ async function readZipExtras(buffer: ArrayBuffer, warnings: ImportWarning[]): Pr
     const rel = wbRels.get(rid)
     if (!rel) continue
     const path = resolvePath('xl/workbook.xml', rel.target)
-    const extras: SheetExtras = {validations: [], charts: [], filters: new Map()}
+    const extras: SheetExtras = {validations: [], charts: [], filters: new Map(), negativeBars: new Map()}
     out.sheets.set(name.toLowerCase(), extras)
     const xml = await read(path)
     if (!xml) continue
     extras.validations = parseValidationsXml(xml)
+    for (const m of xml.matchAll(/<x14:conditionalFormatting\b[\s\S]*?<\/x14:conditionalFormatting>/g)) {
+      const neg = /<x14:negativeFillColor\b[^>]*rgb="[0-9A-Fa-f]{2}([0-9A-Fa-f]{6})"/.exec(m[0])
+      const ref = /<xm:sqref>([^<]+)<\/xm:sqref>/.exec(m[0])
+      if (neg && ref && /type="dataBar"/.test(m[0])) extras.negativeBars.set(ref[1].trim(), '#' + neg[1].toUpperCase())
+    }
     const af = /<autoFilter\b[^>]*>([\s\S]*?)<\/autoFilter>/.exec(xml)
     if (af) {
       for (const fc of af[1].matchAll(/<filterColumn colId="(\d+)"[^>]*>([\s\S]*?)<\/filterColumn>/g)) {
+        const custom = parseCustomFilters(fc[2])
+        if (custom) {
+          extras.filters.set(+fc[1], {custom})
+          continue
+        }
         const fl = /<filters\b([^>]*)>([\s\S]*?)<\/filters>|<filters\b([^>]*)\/>/.exec(fc[2])
         if (!fl) continue
         const values = [...(fl[2] || '').matchAll(/<filter val="([^"]*)"/g)].map(x => unxml(x[1]))
         if (/blank="(1|true)"/.test(fl[1] || fl[3] || '')) values.push('')
-        extras.filters.set(+fc[1], values)
+        extras.filters.set(+fc[1], {values})
       }
     }
     const drawingRid = /<drawing r:id="([^"]+)"/.exec(xml)?.[1]
@@ -320,7 +355,7 @@ async function readZipExtras(buffer: ArrayBuffer, warnings: ImportWarning[]): Pr
 
 /** Снимает служебные префиксы новых функций: _xlfn.XLOOKUP -> XLOOKUP. */
 export function stripXlfn(formula: string): string {
-  return formula.replace(/_xl(?:fn|ws)\./gi, '').replace(/_xlfn\./gi, '')
+  return formula.replace(/_xl(?:fn|ws|pm)\./gi, '')
       // ANCHORARRAY(D1) -> D1#, SINGLE(x) -> @x — как их показывает Excel
       .replace(/(?<![\w.])ANCHORARRAY\(((?:'(?:[^']|'')+'!|[^()!,;\s"]+!)?\$?[A-Za-z]{1,3}\$?\d+)\)/gi, '$1#')
       .replace(/(?<![\w.])SINGLE\((\$?[A-Za-z]{1,3}\$?\d+(?::\$?[A-Za-z]{1,3}\$?\d+)?)\)/gi, '@$1')
@@ -482,18 +517,37 @@ function cfRuleIn(rule: any, theme: string[]): CFRule | null {
       const color = resolveColor(rule.color as XlsxColor | undefined, theme)
       return {type: 'dataBar', color: color || '#638EC6'}
     }
+    case 'iconSet': {
+      // наборы Excel 2010 (треугольники, звёзды, квадраты) — на похожие наши
+      const ext: Record<string, IconSetName> = {'3Triangles': '3Arrows', '3Stars': '3Signs', '5Boxes': '5Quarters', '4RedToBlack': '4TrafficLights'}
+      const name = String(rule.iconSet || '3TrafficLights1')
+      const set: IconSetName = isIconSet(name) ? name : ext[name] || '3TrafficLights1'
+      const cfvo = ((rule.cfvo || []) as Array<{type?: string; value?: unknown}>).slice(1)
+      const types = new Set(cfvo.map(c => c.type))
+      const kind = types.size === 1 ? ({percent: 'percent', percentile: 'percentile', num: 'number'} as const)[[...types][0] as 'percent'] : undefined
+      const thresholds = cfvo.map(c => Number(c.value))
+      const ok = kind && thresholds.length === ICON_SETS[set].length - 1 && thresholds.every(Number.isFinite)
+      return {
+        type: 'iconSet', set,
+        ...(ok ? {thresholds, kind} : {}),
+        ...(rule.reverse ? {reverse: true} : {}),
+        ...(rule.showValue === false || rule.showValue === 0 || rule.showValue === '0' ? {showValue: false} : {})
+      }
+    }
     default:
       return null
   }
 }
 
-function condFormatsFrom(ws: AnyWs, theme: string[]): SheetState['condFormats'] {
+function condFormatsFrom(ws: AnyWs, theme: string[], negativeBars?: Map<string, string>): SheetState['condFormats'] {
   const list: Array<{priority: number; range: CellRange; rule: CFRule}> = []
   for (const cf of (ws.conditionalFormattings || []) as any[]) {
     const ranges = String(cf.ref || '').split(/\s+/).map(decodeRef).filter((g): g is CellRange => !!g)
     for (const rule of cf.rules || []) {
-      const ours = cfRuleIn(rule, theme)
+      let ours = cfRuleIn(rule, theme)
       if (!ours) continue
+      const neg = negativeBars?.get(String(cf.ref || '').trim())
+      if (ours.type === 'dataBar' && neg) ours = {...ours, negativeColor: neg}
       for (const range of ranges) {
         list.push({priority: rule.priority ?? 999, range: {...range, r2: Math.min(range.r2, MAX_ROWS - 1), c2: Math.min(range.c2, MAX_COLS - 1)}, rule: ours})
       }
@@ -671,7 +725,7 @@ function sheetFromExcelJS(
     }
   }
   if (extras?.validations.length) sheet.validations = extras.validations
-  const condFormats = condFormatsFrom(ws, theme)
+  const condFormats = condFormatsFrom(ws, theme, extras?.negativeBars)
   if (condFormats?.length) sheet.condFormats = condFormats
   const af = ws.autoFilter
   if (af) {
@@ -681,8 +735,8 @@ function sheetFromExcelJS(
         ? decodeRef(`${typeof af.from === 'string' ? af.from : colLetters(af.from.column) + af.from.row}:${typeof af.to === 'string' ? af.to : colLetters(af.to.column) + af.to.row}`)
         : null
     if (g) {
-      const columns: Record<string, {values: string[]}> = {}
-      for (const [colId, values] of extras?.filters || []) columns[g.c1 + colId] = {values}
+      const columns: Record<string, ColumnFilter> = {}
+      for (const [colId, f] of extras?.filters || []) columns[g.c1 + colId] = f
       sheet.autoFilter = {range: g, columns}
     }
   }

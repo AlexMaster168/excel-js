@@ -1,5 +1,5 @@
 // Графики в .xlsx (DrawingML): генерация chart/drawing XML при экспорте и разбор
-// при импорте. Наш график — одна серия (подписи + значения) типа bar/line/pie.
+// при импорте. График — подписи + одна или несколько серий типа bar/line/pie.
 
 import {colToLetters, lettersToCol} from '@core/formula/cellRef'
 import {quoteSheetName} from '@core/formula/refShift'
@@ -17,16 +17,20 @@ function absRange(sheet: string, g: CellRange): string {
   return `${quoteSheetName(sheet)}!${a === b ? a : `${a}:${b}`}`
 }
 
+export interface ChartSeriesExport {
+  val: CellRange
+  name: {r: number; c: number} | null
+  values: number[]
+  seriesName: string
+}
+
 export interface ChartExport {
   type: ChartType
   title: string
   sheetName: string
   cat: CellRange | null
-  val: CellRange
-  name: {r: number; c: number} | null
   labels: string[]
-  values: number[]
-  seriesName: string
+  series: ChartSeriesExport[]
 }
 
 function strCache(items: string[]): string {
@@ -42,15 +46,19 @@ function numCache(items: number[]): string {
 
 /** xl/charts/chartN.xml */
 export function chartXml(ch: ChartExport): string {
-  const tx = ch.name
-    ? `<c:tx><c:strRef><c:f>${xml(absRange(ch.sheetName, {r1: ch.name.r, c1: ch.name.c, r2: ch.name.r, c2: ch.name.c}))}</c:f>${strCache([ch.seriesName])}</c:strRef></c:tx>`
-    : ''
   const cat = ch.cat
     ? `<c:cat><c:strRef><c:f>${xml(absRange(ch.sheetName, ch.cat))}</c:f>${strCache(ch.labels)}</c:strRef></c:cat>`
     : ''
-  const val = `<c:val><c:numRef><c:f>${xml(absRange(ch.sheetName, ch.val))}</c:f>${numCache(ch.values)}</c:numRef></c:val>`
   const marker = ch.type === 'line' ? '<c:marker><c:symbol val="circle"/><c:size val="5"/></c:marker>' : ''
-  const ser = `<c:ser><c:idx val="0"/><c:order val="0"/>${tx}${marker}${cat}${val}${ch.type === 'line' ? '<c:smooth val="0"/>' : ''}</c:ser>`
+  // у круговой диаграммы — только первая серия, как и у нас на листе
+  const list = ch.type === 'pie' ? ch.series.slice(0, 1) : ch.series
+  const ser = list.map((s, i) => {
+    const tx = s.name
+      ? `<c:tx><c:strRef><c:f>${xml(absRange(ch.sheetName, {r1: s.name.r, c1: s.name.c, r2: s.name.r, c2: s.name.c}))}</c:f>${strCache([s.seriesName])}</c:strRef></c:tx>`
+      : ''
+    const val = `<c:val><c:numRef><c:f>${xml(absRange(ch.sheetName, s.val))}</c:f>${numCache(s.values)}</c:numRef></c:val>`
+    return `<c:ser><c:idx val="${i}"/><c:order val="${i}"/>${tx}${marker}${cat}${val}${ch.type === 'line' ? '<c:smooth val="0"/>' : ''}</c:ser>`
+  }).join('')
   const axes = '<c:axId val="50010"/><c:axId val="50020"/>'
   let plot: string
   if (ch.type === 'pie') {
@@ -151,8 +159,9 @@ export function parseChartXml(text: string): ParsedChart | null {
       if (v) title = decode(v[1])
     }
   }
-  const ser = /<c:ser>([\s\S]*?)<\/c:ser>/.exec(text)
-  const refs = ser ? [...ser[1].matchAll(/<c:f>([\s\S]*?)<\/c:f>/g)].map(m => decode(m[1])) : []
+  // ссылки всех серий: из них собирается общий диапазон графика
+  const refs = [...text.matchAll(/<c:ser>([\s\S]*?)<\/c:ser>/g)]
+      .flatMap(s => [...s[1].matchAll(/<c:f>([\s\S]*?)<\/c:f>/g)].map(m => decode(m[1])))
   return {type, title, refs}
 }
 

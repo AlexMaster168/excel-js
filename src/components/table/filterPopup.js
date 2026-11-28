@@ -15,7 +15,8 @@ export function closeFilterPopup() {
 
 /**
  * @param anchor элемент-кнопка фильтра
- * @param opts {title, values: [{text, count}], allowed: Set|null, onSort(asc), onApply(list|null)}
+ * @param opts {title, values: [{text, count}], allowed: Set|null, active, kind: text|number|date,
+ *   ops: [op], custom: bool, onSort(asc), onApply(list|null), onCustom(op)}
  */
 export function openFilterPopup(anchor, opts) {
   closeFilterPopup()
@@ -27,7 +28,12 @@ export function openFilterPopup(anchor, opts) {
   el.innerHTML = `
     <button type="button" class="filter-pop__cmd" data-sort="asc"><i class="material-icons">arrow_upward</i>${escapeHtml(t('menu.sortAsc'))}</button>
     <button type="button" class="filter-pop__cmd" data-sort="desc"><i class="material-icons">arrow_downward</i>${escapeHtml(t('menu.sortDesc'))}</button>
-    <button type="button" class="filter-pop__cmd" data-clear${allowed ? '' : ' disabled'}><i class="material-icons">filter_alt_off</i>${escapeHtml(t('filter.clearCol', {name: opts.title}))}</button>
+    <button type="button" class="filter-pop__cmd" data-clear${opts.active ? '' : ' disabled'}><i class="material-icons">filter_alt_off</i>${escapeHtml(t('filter.clearCol', {name: opts.title}))}</button>
+    <button type="button" class="filter-pop__cmd filter-pop__more" data-more><i class="material-icons">${opts.custom ? 'check' : 'tune'}</i>${escapeHtml(t('filter.kind.' + (opts.kind || 'text')))}<i class="material-icons filter-pop__chev">chevron_right</i></button>
+    <div class="filter-pop__ops" hidden>
+      ${(opts.ops || []).map(op => `<button type="button" class="filter-pop__op" data-op="${op}">${escapeHtml(t('filter.op.' + op))}…</button>`).join('')}
+      <button type="button" class="filter-pop__op" data-op="">${escapeHtml(t('filter.customItem'))}…</button>
+    </div>
     <input class="filter-pop__search" type="search" placeholder="${escapeHtml(t('filter.search'))}">
     <div class="filter-pop__list">
       <label class="filter-pop__item filter-pop__all"><input type="checkbox" data-all> ${escapeHtml(t('filter.selectAll'))}</label>
@@ -83,6 +89,13 @@ export function openFilterPopup(anchor, opts) {
     const sort = e.target.closest('[data-sort]')
     if (sort) return finish(() => opts.onSort(sort.dataset.sort === 'asc'))
     if (e.target.closest('[data-clear]')) return finish(() => opts.onApply(null))
+    if (e.target.closest('[data-more]')) {
+      const ops = el.querySelector('.filter-pop__ops')
+      ops.hidden = !ops.hidden
+      return
+    }
+    const op = e.target.closest('[data-op]')
+    if (op) return finish(() => opts.onCustom(op.dataset.op))
     if (e.target.closest('[data-cancel]')) return finish()
     if (e.target.closest('[data-ok]')) {
       const list = values.filter((_, i) => boxes[i].checked).map(v => v.text)

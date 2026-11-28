@@ -16,13 +16,13 @@ import {t} from '@/i18n'
 import {assistKeydown, hideAssist, setAssistNames, updateAssist} from '@/components/formula/assist'
 import {CondFormatter} from '@core/format/condFormat'
 import {checkValue, findValidation, listItems} from '@core/format/validation'
-import {columnValues, hiddenByFilter} from '@core/format/filter'
+import {columnValues, hiddenByFilter, isFilterActive, passesFilter} from '@core/format/filter'
 import {compareValues} from '@core/formula/values'
 import {quoteSheetName} from '@core/formula/refShift'
 import {isValidName} from '@/redux/rootReducer'
 import {choiceDialog} from '@/components/dialog/promptDialog'
 import {
-  cfRuleDialog, defineNameDialog, nameManagerDialog, noteDialog, validationDialog
+  cfRuleDialog, customFilterDialog, defineNameDialog, filterMenuOps, iconSetDialog, nameManagerDialog, noteDialog, validationDialog
 } from '@/components/dialog/featureDialogs'
 import {closeFilterPopup, openFilterPopup} from './filterPopup'
 import {toast} from '@/components/dialog/toast'
@@ -882,10 +882,30 @@ export class Table extends ExcelComponent {
     const values = columnValues(this.display, this.sheetIndex, af.range, col)
     const cur = af.columns[col]
     const head = this.display.cell(this.sheetIndex, af.range.r1, col).text || colToLetters(col)
+    // тип столбца — по большинству значений: числа/даты или текст
+    const nums = values.filter(v => v.num !== null).reduce((s, v) => s + v.count, 0)
+    const texts = values.filter(v => v.num === null && v.text !== '').reduce((s, v) => s + v.count, 0)
+    const kind = nums > texts ? 'number' : 'text'
+    const custom = cur && cur.custom && cur.custom.items.length ? cur.custom : null
     openFilterPopup(btn, {
       title: head,
       values,
-      allowed: cur ? new Set(cur.values) : null,
+      kind,
+      ops: filterMenuOps(kind),
+      custom: !!custom,
+      active: isFilterActive(cur),
+      // при отборе по условию отмечены значения, которые его проходят
+      allowed: custom
+        ? new Set(values.filter(v => passesFilter(cur, v.text, v.num !== null ? v.num : v.text)).map(v => v.text))
+        : cur && cur.values ? new Set(cur.values) : null,
+      onCustom: async op => {
+        const res = await customFilterDialog({title: head, kind, op: op || undefined, current: op ? null : custom})
+        if (res) {
+          const columns = {...this.sheet.autoFilter.columns, [col]: {custom: res}}
+          this.applyFilterColumns(columns)
+        }
+        this.focus()
+      },
       onSort: asc => {
         const g = af.range
         const order = displayOrder(this.display, this.sheetIndex, g.r1 + 1, g.r2, col, asc)
@@ -979,6 +999,8 @@ export class Table extends ExcelComponent {
     let rule = null
     if (kind === 'dataBar') rule = {type: 'dataBar', color: arg}
     else if (kind === 'colorScale') rule = {type: 'colorScale', colors: arg}
+    else if (kind === 'iconSet') rule = {type: 'iconSet', set: arg}
+    else if (kind === 'iconSetCustom') rule = await iconSetDialog()
     else if (kind === 'aboveAverage' || kind === 'belowAverage') {
       rule = {type: 'aboveAverage', below: kind === 'belowAverage', style: {backgroundColor: '#FFC7CE', color: '#9C0006'}}
     } else if (kind === 'blanks') {

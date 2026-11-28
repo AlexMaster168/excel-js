@@ -376,3 +376,39 @@ select.dialog__input {
   text-align: center;
   font-size: 12px;
 }
+
+.icon-rules {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid #e3e3e3;
+  border-radius: 4px;
+  background: #fafafa;
+}
+
+.icon-rules__row {
+  display: grid;
+  grid-template-columns: 22px auto 90px;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+
+  svg {
+    display: block;
+  }
+}
+
+.cfilter {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin: 6px 0;
+}
+
+.cfilter__join {
+  display: flex;
+  grid-column: 1 / -1;
+  gap: 18px;
+  padding-left: 4px;
+}

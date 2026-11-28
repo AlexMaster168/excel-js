@@ -4,6 +4,7 @@
 import {escapeHtml} from '@core/utils'
 import {modal} from '@/components/dialog/promptDialog'
 import {t} from '@/i18n'
+import {ICON_SETS, defaultThresholds, iconSvg} from '@core/format/icons'
 
 const OPERATORS = ['between', 'notBetween', 'equal', 'notEqual', 'greaterThan', 'lessThan',
   'greaterThanOrEqual', 'lessThanOrEqual']
@@ -240,5 +241,136 @@ export function nameManagerDialog(names, newRef) {
         body.lastElementChild.querySelector('input').focus()
       }
     })
+  })
+}
+
+// ---------------- наборы значков ----------------
+
+/** Группы наборов значков, как в меню Excel. */
+export const ICON_GROUPS = [
+  ['directional', ['3Arrows', '3ArrowsGray', '4Arrows', '4ArrowsGray', '5Arrows', '5ArrowsGray']],
+  ['shapes', ['3TrafficLights1', '3Signs', '4TrafficLights']],
+  ['indicators', ['3Symbols', '3Symbols2', '3Flags']],
+  ['ratings', ['4Rating', '5Rating', '5Quarters']]
+]
+
+/** Значки набора от лучшего к худшему (так их показывает Excel). */
+export function iconRow(set, size = 16) {
+  const n = ICON_SETS[set].length
+  return `<span class="cf-icons">${Array.from({length: n}, (_, i) => iconSvg(set, n - 1 - i, size)).join('')}</span>`
+}
+
+/**
+ * Настройка набора значков: Promise<CFRule|null>.
+ * defaults — {set, kind, thresholds, reverse, showValue}.
+ */
+export function iconSetDialog(defaults = {}) {
+  let set = defaults.set || '3Arrows'
+  const sets = ICON_GROUPS.flatMap(g => g[1])
+  return new Promise(resolve => {
+    const overlay = modal(`
+      <div class="dialog__title">${escapeHtml(t('cf.icons.title'))}</div>
+      <div class="dialog__grid">
+        ${row(t('cf.icons.style'), `<select class="dialog__input" name="set">${sets.map(s => opt(s, t('cf.icon.' + s), set)).join('')}</select>`)}
+        ${row(t('cf.icons.type'), `<select class="dialog__input" name="kind">${['percent', 'number', 'percentile'].map(k => opt(k, t('cf.icons.kind.' + k), defaults.kind || 'percent')).join('')}</select>`)}
+        <div class="icon-rules" data-rules></div>
+        <label class="dialog__check"><input type="checkbox" name="reverse"${defaults.reverse ? ' checked' : ''}> ${escapeHtml(t('cf.icons.reverse'))}</label>
+        <label class="dialog__check"><input type="checkbox" name="only"${defaults.showValue === false ? ' checked' : ''}> ${escapeHtml(t('cf.icons.only'))}</label>
+      </div>
+      ${buttons()}`,
+    o => {
+      const kind = o.querySelector('[name=kind]').value
+      const th = [...o.querySelectorAll('[data-th]')].map(i => Number(String(i.value).replace(',', '.')))
+      const n = ICON_SETS[set].length
+      // поля идут сверху вниз (от большего порога), в правиле — по возрастанию
+      const thresholds = th.reverse()
+      const ok = thresholds.length === n - 1 && thresholds.every(Number.isFinite)
+      resolve({
+        type: 'iconSet', set,
+        ...(ok ? {thresholds, kind} : {}),
+        ...(o.querySelector('[name=reverse]').checked ? {reverse: true} : {}),
+        ...(o.querySelector('[name=only]').checked ? {showValue: false} : {})
+      })
+    }, () => resolve(null), 'select', 'dialog--wide')
+    const box = overlay.querySelector('[data-rules]')
+    const draw = keep => {
+      const n = ICON_SETS[set].length
+      const th = keep && defaults.thresholds && defaults.thresholds.length === n - 1 ? defaults.thresholds : defaultThresholds(n)
+      const rev = overlay.querySelector('[name=reverse]').checked
+      let html = ''
+      for (let i = n - 1; i >= 0; i--) {
+        const icon = iconSvg(set, rev ? n - 1 - i : i, 18)
+        html += `<div class="icon-rules__row">${icon}` + (i > 0
+          ? `<span>${escapeHtml(t('cf.icons.when'))} ≥</span><input class="dialog__input" data-th value="${th[i - 1]}">`
+          : `<span>${escapeHtml(t('cf.icons.otherwise'))}</span>`) + '</div>'
+      }
+      box.innerHTML = html
+    }
+    draw(true)
+    overlay.querySelector('[name=set]').addEventListener('change', e => {
+      set = e.target.value
+      draw(false)
+    })
+    overlay.querySelector('[name=reverse]').addEventListener('change', () => {
+      const vals = [...box.querySelectorAll('[data-th]')].map(i => i.value)
+      draw(false)
+      box.querySelectorAll('[data-th]').forEach((i, k) => (i.value = vals[k]))
+    })
+  })
+}
+
+// ---------------- пользовательский автофильтр ----------------
+
+const TEXT_OPS = ['equal', 'notEqual', 'beginsWith', 'notBeginsWith', 'endsWith', 'notEndsWith', 'contains', 'notContains']
+const NUM_OPS = ['equal', 'notEqual', 'greaterThan', 'greaterThanOrEqual', 'lessThan', 'lessThanOrEqual']
+
+/** Операторы для меню «Числовые/Текстовые фильтры» (between — два условия через И). */
+export function filterMenuOps(kind) {
+  return kind === 'text'
+    ? ['equal', 'notEqual', 'beginsWith', 'endsWith', 'contains', 'notContains']
+    : ['equal', 'notEqual', 'greaterThan', 'greaterThanOrEqual', 'lessThan', 'lessThanOrEqual', 'between']
+}
+
+/**
+ * Окно «Пользовательский автофильтр»: Promise<{and, items}|null>.
+ * kind — text|number|date; op — оператор, выбранный в меню; current — текущий отбор.
+ */
+export function customFilterDialog({title, kind, op, current}) {
+  const ops = kind === 'text' ? [...TEXT_OPS, ...NUM_OPS.slice(2)] : [...NUM_OPS, ...TEXT_OPS.slice(2)]
+  let items = current?.items?.length ? current.items : []
+  let and = current ? current.and : true
+  if (op === 'between') {
+    items = [{op: 'greaterThanOrEqual', value: ''}, {op: 'lessThanOrEqual', value: ''}]
+    and = true
+  } else if (op) {
+    items = [{op, value: ''}]
+  }
+  const first = items[0] || {op: kind === 'text' ? 'contains' : 'greaterThan', value: ''}
+  const second = items[1] || {op: '', value: ''}
+  const select = (name, cur, allowEmpty) => `<select class="dialog__input" name="${name}">` +
+    (allowEmpty ? opt('', '', cur) : '') +
+    ops.map(o => opt(o, t('filter.op.' + o), cur)).join('') + '</select>'
+  const value = (name, v) => `<input class="dialog__input" name="${name}" value="${escapeHtml(v)}">`
+  return new Promise(resolve => {
+    modal(`
+      <div class="dialog__title">${escapeHtml(t('filter.custom'))}</div>
+      <div class="dialog__text">${escapeHtml(t('filter.showRows', {name: title}))}</div>
+      <div class="cfilter">
+        ${select('op1', first.op, false)}${value('v1', first.value)}
+        <div class="cfilter__join">
+          <label class="dialog__check"><input type="radio" name="join" value="and"${and ? ' checked' : ''}> ${escapeHtml(t('filter.and'))}</label>
+          <label class="dialog__check"><input type="radio" name="join" value="or"${and ? '' : ' checked'}> ${escapeHtml(t('filter.or'))}</label>
+        </div>
+        ${select('op2', second.op, true)}${value('v2', second.value)}
+      </div>
+      <div class="dialog__hint">${escapeHtml(t('filter.wildcards'))}</div>
+      ${buttons()}`,
+    o => {
+      const get = n => o.querySelector(`[name=${n}]`).value
+      const list = [[get('op1'), get('v1')], [get('op2'), get('v2')]]
+          .filter(([op, v]) => op && (v.trim() !== '' || op === 'equal' || op === 'notEqual'))
+          .map(([op, v]) => ({op, value: v.trim()}))
+      resolve(list.length ? {and: o.querySelector('[name=join]:checked').value === 'and', items: list} : null)
+    }, () => resolve(null), '[name=v1]', 'dialog--wide')
   })
 }

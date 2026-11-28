@@ -9,6 +9,7 @@ import {formatKind, presetFormat} from '@core/format/numfmt'
 import {showContextMenu} from '@/components/context-menu/contextMenu'
 import {showColorPicker} from '@/components/toolbar/colorPicker'
 import {t} from '@/i18n'
+import {ICON_GROUPS, iconRow} from '@/components/dialog/featureDialogs'
 
 const FONTS = ['Calibri', 'Arial', 'Times New Roman', 'Verdana', 'Tahoma', 'Georgia',
   'Courier New', 'Segoe UI', 'Roboto', 'Consolas', 'Trebuchet MS', 'Comic Sans MS']
@@ -216,6 +217,15 @@ function cfMenuItems(emit) {
     {label: t('cf.colorScales'), icon: 'gradient', items: SCALES.map(([k, cols]) => ({
       label: sw(`linear-gradient(90deg,${cols.join(',')})`) + escapeHtml(t('cf.scale.' + k)), onClick: cf('colorScale', cols)
     }))},
+    {label: t('cf.iconSets'), icon: 'traffic', items: [
+      ...ICON_GROUPS.flatMap(([group, sets], gi) => [
+        ...(gi ? [{divider: true}] : []),
+        {header: t('cf.iconGroup.' + group)},
+        ...sets.map(set => ({label: iconRow(set) + escapeHtml(t('cf.icon.' + set)), onClick: cf('iconSet', set)}))
+      ]),
+      {divider: true},
+      {label: t('cf.icons.more') + '…', onClick: cf('iconSetCustom')}
+    ]},
     {divider: true},
     {label: t('cf.k.formula') + '…', icon: 'functions', onClick: cf('formula')},
     {divider: true},

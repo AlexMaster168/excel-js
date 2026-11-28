@@ -3,7 +3,7 @@
 [Русский](README.md) · **English**
 
 A browser spreadsheet that behaves like Excel: a tabbed ribbon, a formula bar with hints,
-180+ functions and **spilling dynamic arrays**, named ranges, conditional formatting, data
+190 functions, **spilling dynamic arrays**, `LET` and `LAMBDA`, named ranges, conditional formatting, data
 validation, AutoFilter, notes, number formats, borders, freeze panes, AutoFill, multiple
 sheets, charts, and real `.xlsx` import and export (all of the above, charts included,
 survive both ways). The UI is available in Russian, Ukrainian and English. No React or Vue: the
@@ -41,6 +41,9 @@ core is strict TypeScript, the UI runs on a small custom framework, and Vite bui
 - **Status bar** shows average, count, min, max and sum of the selection, plus 50–200 %
   zoom.
 - **Undo / redo** for every change.
+- **Charts** with a built-in SVG renderer (column, line, pie), built from the selection or
+  the current region. Several series work like in Excel: each column (or row) is a series
+  and the header gives its name; column charts group the bars and show a legend.
 
 ### Data: filter, validation, conditional formatting, notes
 
@@ -50,11 +53,16 @@ core is strict TypeScript, the UI runs on a small custom framework, and Vite bui
 
 - **Conditional formatting:** highlight rules (greater than, less than, between, equal to,
   text that contains, duplicate and unique values, blanks), top/bottom N items or N %,
-  above/below average, **data bars**, 2- and 3-color **color scales**, and formula rules
+  above/below average, **data bars** (negative values get an axis at zero and red bars to
+  the left), 2- and 3-color **color scales**, **icon sets** (Excel's 15 sets: arrows,
+  traffic lights, signs, symbols, flags, ratings and quarters, with percent, percentile or
+  number thresholds, reverse order and “show icon only”), and formula rules
   (`=$B2>100`, references relative to the top-left cell). Rules stack by priority like in
   Excel; “Clear formats” removes them too.
 - **AutoFilter** (`Ctrl+Shift+L`): header buttons and a popup with sorting, search and
-  value check boxes (blanks included), across several columns. Filtered rows are hidden,
+  value check boxes (blanks included), **number and text filters** (greater than, between,
+  begins with, contains, `?` and `*` wildcards, two conditions joined by And/Or in the
+  Custom AutoFilter dialog), across several columns. Filtered rows are hidden,
   their row numbers turn blue, and the status bar and copying only use visible cells.
 - **Data validation:** list (comma-separated values or a range), whole number, decimal,
   date, time, text length, and custom formula, with between, greater than and the other
@@ -93,6 +101,14 @@ core is strict TypeScript, the UI runs on a small custom framework, and Vite bui
   greyed out in the formula bar. If data is in the way you get `#SPILL!`. `A1#` refers to
   the whole spill (`=SUM(D2#)`), and `@` is implicit intersection (`=@A1:A10` takes the
   value from the formula's row).
+- **Scalar functions over arrays:** `=LEN(A2:A9)`, `=ROUND(B2:B9*1.2,0)`,
+  `=COUNTIF(A:A,D2:D5)`, `=XLOOKUP(D2:D5,…)`, `=IF(A2:A9>100,"yes","no")` and
+  `=IFERROR(B2:B9/C2:C9,0)` spill element by element, like Excel 365. Range arguments
+  (`SUM`, the range in `COUNTIF`) are not lifted.
+- **`LET` and `LAMBDA`:** `=LET(s,SUM(B2:B9),n,COUNT(B2:B9),s/n)`, immediate calls such as
+  `=LAMBDA(x,x*2)(5)`, lambdas stored in LET variables with closures, **custom functions
+  through names** (define `Markup` as `LAMBDA(x,x*1.2)`, then use `=Markup(B2)`; recursion
+  works), `ISOMITTED`, and `MAP`, `REDUCE`, `SCAN`, `BYROW`, `BYCOL`, `MAKEARRAY`.
 - **Named ranges and constants:** `=SUM(Revenue)*(1+VAT)`. Define a name in the Name Box
   (type it and press `Enter`), with Define Name, or in the Name Manager (`Ctrl+F3`). A
   selection matching a name shows that name in the Name Box, typing a name jumps to it,
@@ -104,7 +120,7 @@ core is strict TypeScript, the UI runs on a small custom framework, and Vite bui
   gets the same currency format (₴, $…).
 - **Memoized evaluation:** a chain of 3,000 dependent formulas computes in milliseconds.
 
-There are **181 functions in 8 categories**, each with a description in three languages:
+There are **190 functions in 8 categories**, each with a description in three languages:
 math (`SUMIF(S)`, `SUMPRODUCT`, `SUBTOTAL`, `ROUND*`, …), statistical (`AVERAGEIF(S)`,
 `COUNTIF(S)`, `MIN/MAXIFS`, `MEDIAN`, `STDEV`, `RANK`, `PERCENTILE`, …), logical (`IF`, `IFS`,
 `IFERROR`, `SWITCH`, …), text (`TEXT`, `TEXTJOIN`, `SEARCH`, `SUBSTITUTE`, `TEXTBEFORE`, …),
@@ -137,7 +153,7 @@ the selected language.
   column widths, row heights, merges and **freeze panes**, plus **named ranges**, **dynamic
   arrays** (`A1#`, `@`), **conditional formatting**, **data validation** (including lists
   from other sheets), **notes**, **AutoFilter with its criteria**, **hidden rows and
-  columns**, and **charts** (type, title, range and position).
+  columns**, and **charts** (type, title, every series and position).
 - **Formulas are verified:** after import, the workbook is recalculated and compared with
   the results Excel cached in the file. A formula that computes differently, or that uses
   an unsupported function, is replaced by the cached value, and you get a warning.
@@ -149,8 +165,11 @@ the selected language.
   prefixes so Excel recognizes them), writes typed values, styles, formats, sizes, merges
   and frozen panes, and bakes table-object styling into cell styles. What ExcelJS can't do
   is written straight into the package: workbook names, dynamic-array metadata (Excel sees
-  a real spill, not a legacy array formula), AutoFilter criteria and **DrawingML charts**
-  (column, line and pie, which become regular editable Excel charts linked to the cells).
+  a real spill, not a legacy array formula), AutoFilter criteria (value lists and
+  conditions), the x14 data bar extension (axis and red negative bars) and multi-series
+  **DrawingML charts** (column, line and pie, which become regular editable Excel charts
+  linked to the cells). `LET`/`LAMBDA` are written in file form
+  (`_xlfn.LAMBDA(_xlpm.x,…)`) and icon sets as standard `iconSet` rules.
   Exported files were verified by opening them in Microsoft Excel and importing them back
   after Excel re-saved them.
 - **CSV export** of the current sheet writes displayed values, with a BOM and a
@@ -189,21 +208,20 @@ On the home page, **Demo workbook** creates a sample that shows the features.
 
 ## Tests
 
-The project has 158 Vitest tests. They cover the formula engine (functions, arrays,
-spilling, `A1#`, `@`, names, cross-sheet references, dates, cycles, performance),
+The project has 189 Vitest tests. They cover the formula engine (functions, arrays,
+spilling, lifting scalar functions over arrays, `LET`/`LAMBDA` and helper functions, `A1#`, `@`, names, cross-sheet references, dates, cycles, performance),
 reference rewriting on insert/delete and sheet rename, number formats, conditional
-formatting, data validation, AutoFilter, `.xlsx` round trips with every Excel feature and
+formatting (icon sets, negative data bars), data validation, AutoFilter (conditions,
+wildcards, And/Or), multi-series charts, `.xlsx` round trips with every Excel feature and
 charts, a fixture saved by real Excel, CSV, theme colors, sheet operations, AutoFill and
 sorting, undo/redo, charts, and translation completeness.
 
 ## Limitations
 
-- Plain functions are not lifted over arrays: `=LEN(A1:A3)` takes the first value instead
-  of spilling (operators, references and array functions such as `SORT`, `FILTER`,
-  `UNIQUE`, `SEQUENCE`, `INDEX` and `XLOOKUP` do spill). `LET` and `LAMBDA` are not
-  supported.
-- Conditional formatting has no icon sets; data bars start at zero with no negative axis.
-- AutoFilter filters by a list of values; conditions like “greater than 100” or “begins
-  with” can't be set in the filter popup.
-- A chart has one series (labels + values); multi-series charts from files keep their
-  range, type, title and position.
+- Three chart types: column, line and pie. Negative values are drawn as zero and there is
+  no secondary axis; scatter, area and doughnut charts from files open as the closest type.
+- Conditional formatting rules can be added and cleared, but there is no Manage Rules
+  dialog for editing or reordering existing rules.
+- AutoFilter has no filtering by color, no Top 10 and no grouping of dates by year and
+  month.
+- No PivotTables, sparklines or threaded comments (notes are supported).

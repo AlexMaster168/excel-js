@@ -21,6 +21,8 @@ export type Node =
   | {k: 'spill'; sheet?: string; row: number; col: number}
   /** @x — неявное пересечение (одно значение вместо массива). */
   | {k: 'ii'; a: Node}
+  /** Вызов значения-лямбды: LAMBDA(x, x+1)(5), f(3) для f из LET. */
+  | {k: 'invoke'; fn: Node; args: Node[]}
 
 type TokenType =
   | 'NUMBER' | 'STRING' | 'REF' | 'NAME' | 'OP' | 'ERROR'
@@ -300,6 +302,11 @@ class Parser {
 
   private postfix(): Node {
     let a = this.rangeOp()
+    // (лямбда)(аргументы) — ")(" в обычной формуле не встречается
+    while (this.peek()?.type === 'LPAREN' && (a.k === 'call' || a.k === 'invoke' || this.tokens[this.pos - 1]?.type === 'RPAREN')) {
+      this.pos++
+      a = {k: 'invoke', fn: a, args: this.argList()}
+    }
     if (this.isOp('#')) {
       this.pos++
       if (a.k !== 'ref') throw new FormulaError('REF', 'Bad spill reference')
@@ -368,7 +375,8 @@ class Parser {
         const up = t.value.toUpperCase()
         if (up === 'TRUE') return {k: 'bool', v: true}
         if (up === 'FALSE') return {k: 'bool', v: false}
-        return {k: 'name', name: t.value}
+        // _xlpm.x — параметр LET/LAMBDA в файлах Excel
+        return {k: 'name', name: t.value.replace(/^_xlpm\./i, '')}
       }
       default:
         throw new FormulaError('ERROR', `Unexpected token: ${t.value}`)
@@ -392,8 +400,20 @@ class Parser {
 
   private call(): Node {
     // имена вида _xlfn.XLOOKUP / _xlws.SORT приходят из файлов Excel
-    const name = this.tokens[this.pos].value.toUpperCase().replace(/^(_XL(FN|WS)\.)+/, '')
+    const name = this.tokens[this.pos].value.toUpperCase().replace(/^(_XL(FN|WS|PM)\.)+/, '')
     this.pos += 2
+    const args = this.argList()
+    if (name === 'ANCHORARRAY' && args.length === 1 && args[0].k === 'ref') {
+      return {k: 'spill', sheet: args[0].sheet, row: args[0].row, col: args[0].col}
+    }
+    if (name === 'SINGLE' && args.length === 1) {
+      return {k: 'ii', a: args[0]}
+    }
+    return {k: 'call', name, args}
+  }
+
+  /** Аргументы после уже съеденной '(' до ')' включительно. */
+  private argList(): Node[] {
     const args: Node[] = []
     if (this.peek()?.type !== 'RPAREN') {
       for (;;) {
@@ -415,13 +435,7 @@ class Parser {
       throw new FormulaError('ERROR', 'Expected )')
     }
     this.pos++
-    if (name === 'ANCHORARRAY' && args.length === 1 && args[0].k === 'ref') {
-      return {k: 'spill', sheet: args[0].sheet, row: args[0].row, col: args[0].col}
-    }
-    if (name === 'SINGLE' && args.length === 1) {
-      return {k: 'ii', a: args[0]}
-    }
-    return {k: 'call', name, args}
+    return args
   }
 }
 

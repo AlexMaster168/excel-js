@@ -2,7 +2,7 @@ import {describe, expect, it} from 'vitest'
 import {readFileSync} from 'node:fs'
 import {resolve} from 'node:path'
 import {exportXlsxBuffer, sheetToCsv, toExcelFormula} from '@core/xlsx/export'
-import {parseSpreadsheetFile} from '@core/xlsx/import'
+import {parseSpreadsheetFile, stripXlfn} from '@core/xlsx/import'
 import {parseCsv} from '@core/xlsx/csv'
 import {applyTint, parseThemeColors, resolveColor} from '@core/xlsx/theme'
 import {emptySheet} from '@/redux/initialState'
@@ -243,11 +243,56 @@ describe('xlsx: функции Excel туда и обратно', () => {
     expect([d.cell(0, 1, 3).text, d.cell(0, 0, 4).text, d.cell(0, 0, 5).text, d.cell(0, 1, 6).text]).toEqual(['2', '6', '180', '30'])
   })
 
+  it('значки, отрицательные гистограммы, условия фильтра, LET/LAMBDA и именованная лямбда', async () => {
+    const s = sheetWith({
+      '0:0': 'Товар', '0:1': 'Δ',
+      '1:0': 'Кофе', '1:1': '-20',
+      '2:0': 'Чай', '2:1': '50',
+      '3:0': 'Какао', '3:1': '120',
+      '0:3': '=LET(x;B2:B4;f;LAMBDA(v;v*2);f(SUM(x)))', '0:4': '=МаксДва(5;9)', '0:5': '=LEN(A2:A4)'
+    }, 'Лист1')
+    s.condFormats = [
+      {id: 'i', range: {r1: 1, c1: 1, r2: 3, c2: 1}, rule: {type: 'iconSet', set: '3Arrows', thresholds: [0, 100], kind: 'number', showValue: false}},
+      {id: 'b', range: {r1: 1, c1: 1, r2: 3, c2: 1}, rule: {type: 'dataBar', color: '#638EC6', negativeColor: '#FF0000'}},
+      {id: 'q', range: {r1: 1, c1: 2, r2: 3, c2: 2}, rule: {type: 'iconSet', set: '5Rating', reverse: true}}
+    ]
+    s.autoFilter = {range: {r1: 0, c1: 0, r2: 3, c2: 1}, columns: {
+      0: {custom: {and: false, items: [{op: 'beginsWith', value: 'Ко'}, {op: 'contains', value: 'ка'}]}},
+      1: {custom: {and: true, items: [{op: 'greaterThan', value: '0'}, {op: 'lessThanOrEqual', value: '100'}]}}
+    }}
+    const state = {...doc(s), names: [{name: 'МаксДва', ref: 'LAMBDA(a;b;MAX(a;b)*2)'}]}
+    const buf = await exportXlsxBuffer(state)
+    if (process.env.DUMP_XLSX) {
+      const {writeFileSync} = await import('node:fs')
+      writeFileSync(process.env.DUMP_XLSX, new Uint8Array(buf))
+    }
+    const res = await parseSpreadsheetFile(new File([buf], 'book.xlsx'))
+    const t = res.sheets[0]
+    expect(t.condFormats!.map(c => c.rule)).toEqual([
+      {type: 'iconSet', set: '3Arrows', thresholds: [0, 100], kind: 'number', showValue: false},
+      {type: 'dataBar', color: '#638EC6', negativeColor: '#FF0000'},
+      {type: 'iconSet', set: '5Rating', thresholds: [20, 40, 60, 80], kind: 'percent', reverse: true}
+    ])
+    expect(t.autoFilter!.columns).toEqual(s.autoFilter.columns)
+    expect(t.dataState['0:3']).toBe('=LET(x,B2:B4,f,LAMBDA(v,v*2),f(SUM(x)))')
+    expect(res.names).toEqual([{name: 'МаксДва', ref: 'LAMBDA(a,b,MAX(a,b)*2)'}])
+    const d = new SheetDisplay(res.sheets, undefined, res.names)
+    expect([d.cell(0, 0, 3).text, d.cell(0, 0, 4).text, d.cell(0, 2, 5).text]).toEqual(['300', '18', '5'])
+  })
+
   it('формулы с A1# и @ пишутся в файловом виде', () => {
     expect(toExcelFormula('SUM(D1#)+Лист2!A1#')).toBe('SUM(_xlfn.ANCHORARRAY(D1))+_xlfn.ANCHORARRAY(Лист2!A1)')
     expect(toExcelFormula('@A1:A5')).toBe('A1:A5')
     expect(toExcelFormula('@(A1:A3*2)')).toBe('A1:A3*2')
     expect(toExcelFormula('SUM(@A1:A3)')).toBe('SUM(_xlfn.SINGLE(A1:A3))')
     expect(toExcelFormula('FILTER(A1:A3;A1:A3>1)')).toBe('_xlfn._xlws.FILTER(A1:A3,A1:A3>1)')
+  })
+
+  it('LET/LAMBDA: параметры с _xlpm., обратно без префиксов', () => {
+    const file = toExcelFormula('LET(x;A1*2;f;LAMBDA(v;v+x);f(3)+Ставка)')
+    expect(file).toBe('_xlfn.LET(_xlpm.x,A1*2,_xlpm.f,_xlfn.LAMBDA(_xlpm.v,_xlpm.v+_xlpm.x),_xlpm.f(3)+Ставка)')
+    expect(stripXlfn(file)).toBe('LET(x,A1*2,f,LAMBDA(v,v+x),f(3)+Ставка)')
+    expect(toExcelFormula('SUM({1;2;3})+INDEX({1,2;3,4};2;1)')).toBe('SUM({1;2;3})+INDEX({1,2;3,4},2,1)')
+    expect(toExcelFormula('MAP(A1:A3;LAMBDA(a;a*2))')).toBe('_xlfn.MAP(A1:A3,_xlfn.LAMBDA(_xlpm.a,_xlpm.a*2))')
   })
 })

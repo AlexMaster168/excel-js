@@ -8,6 +8,7 @@ import {renderChartSvg} from '@core/chart/render'
 import {chartDataFromRange} from '@core/chart/data'
 import {ADD_SIZE, HEADER_HEIGHT, ROW_HEAD_WIDTH} from './geometry'
 import {t} from '@/i18n'
+import {iconSvg} from '@core/format/icons'
 
 const BORDER_WIDTH = {thin: 1, medium: 2, thick: 3, double: 3, dashed: 1, dotted: 1}
 const BORDER_CSS = {thin: 'solid', medium: 'solid', thick: 'solid', double: 'double', dashed: 'dashed', dotted: 'dotted'}
@@ -125,11 +126,21 @@ function cellHtml(ctx, r, c, stickyLeft) {
     fbtn = `<span class="flt-btn${on ? ' on' : ''}" data-filter-col="${c}" title="${escapeHtml(t(on ? 'filter.active' : 'filter.button'))}">` +
       `<i class="material-icons">${on ? 'filter_alt' : 'arrow_drop_down'}</i></span>`
   }
-  const bar = cf && cf.bar
-    ? `<div class="cf-bar" style="width:calc(${(cf.bar.pct * 100).toFixed(1)}% - 4px);background:linear-gradient(90deg,${cf.bar.color},${cf.bar.color}33)"></div>`
-    : ''
-  const text = escapeHtml(disp.text)
-  return `<div class="${cls}" data-id="${id}" style="${style}">${bar}<div class="cv">${text}</div>${fbtn}</div>`
+  let deco = ''
+  if (cf && cf.bar) {
+    const b = cf.bar
+    // полоса от оси: положительная — градиент вправо, отрицательная — влево
+    const grad = b.negative ? `linear-gradient(270deg,${b.color},${b.color}33)` : `linear-gradient(90deg,${b.color},${b.color}33)`
+    deco += `<div class="cf-bar${b.negative ? ' neg' : ''}" style="left:calc(2px + (100% - 4px) * ${b.from.toFixed(4)});width:calc((100% - 4px) * ${(b.to - b.from).toFixed(4)});background:${grad}"></div>`
+    if (b.axis !== undefined) deco += `<div class="cf-axis" style="left:calc(2px + (100% - 4px) * ${b.axis.toFixed(4)})"></div>`
+  }
+  let text = escapeHtml(disp.text)
+  if (cf && cf.icon) {
+    cls += ' has-icon'
+    deco += `<span class="cf-icon">${iconSvg(cf.icon.set, cf.icon.index)}</span>`
+    if (cf.icon.hideValue) text = ''
+  }
+  return `<div class="${cls}" data-id="${id}" style="${style}">${deco}<div class="cv">${text}</div>${fbtn}</div>`
 }
 
 function colHeaderHtml(ctx, c, stickyLeft) {

@@ -81,3 +81,15 @@
   border: 1px solid #ccc;
   border-radius: 2px;
 }
+
+.cf-icons {
+  display: inline-flex;
+  gap: 1px;
+  width: 92px;
+  margin-right: 8px;
+  vertical-align: middle;
+
+  svg {
+    display: block;
+  }
+}

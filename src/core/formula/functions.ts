@@ -8,6 +8,7 @@ import type {Node} from '@core/formula/parser'
 import type {CallContext} from '@core/formula/evaluator'
 import {
   FormulaError,
+  LambdaValue,
   compareValues,
   dateToSerial,
   nowSerial,
@@ -44,6 +45,11 @@ export interface FormulaFunction {
    * args — если массив пришёл в аргументах.
    */
   array?: 'always' | 'args'
+  /**
+   * Скалярные аргументы, по которым функция «поднимается» на массив (=LEN(A1:A3)
+   * разливается): all — все, список индексов или предикат по индексу.
+   */
+  lift?: 'all' | number[] | ((i: number) => boolean)
 }
 
 // ---------------- хелперы аргументов ----------------
@@ -444,6 +450,70 @@ function tryArg(ctx: CallContext, node: Node | undefined): Val {
   }
 }
 
+/** Вычисляет ленивый аргумент, ошибку возвращает значением (матрица не разворачивается). */
+function tryVal(ctx: CallContext, node: Node | undefined, def: Val = null): Val {
+  if (!node) return def
+  try {
+    return ctx.arg(node)
+  } catch (e) {
+    if (e instanceof FormulaError) return e
+    throw e
+  }
+}
+
+const isArr = (v: Val): v is Matrix => v instanceof Matrix && v.rows * v.cols > 1
+
+/** Поэлементно по нескольким значениям с растягиванием 1xN/Nx1 (как в операторах). */
+function zipCells(vals: Val[], f: (xs: CellValue[]) => CellValue): Matrix {
+  let rows = 1
+  let cols = 1
+  for (const v of vals) {
+    if (v instanceof Matrix) {
+      rows = Math.max(rows, v.rows)
+      cols = Math.max(cols, v.cols)
+    }
+  }
+  const pick = (v: Val, r: number, c: number): CellValue => {
+    if (!(v instanceof Matrix)) return v
+    const rr = v.rows === 1 ? 0 : r
+    const cc = v.cols === 1 ? 0 : c
+    return rr < v.rows && cc < v.cols ? v.get(rr, cc) : new FormulaError('NA')
+  }
+  const out: CellValue[][] = []
+  for (let r = 0; r < rows; r++) {
+    const line: CellValue[] = []
+    for (let c = 0; c < cols; c++) {
+      try {
+        line.push(f(vals.map(v => pick(v, r, c))))
+      } catch (e) {
+        if (!(e instanceof FormulaError)) throw e
+        line.push(e)
+      }
+    }
+    out.push(line)
+  }
+  return Matrix.of(out)
+}
+
+/** Аргумент-лямбда. */
+function lam(v: Val | undefined): LambdaValue {
+  if (v instanceof LambdaValue) return v
+  if (v instanceof FormulaError) throw v
+  throw new FormulaError('VALUE', 'Expected LAMBDA')
+}
+
+/** Вызов лямбды; ctx — контекст ячейки. */
+function call(ctx: CallContext, f: LambdaValue, ...args: Val[]): Val {
+  return ctx.ev.invoke(f, args, ctx.sheet, ctx.row, ctx.col)
+}
+
+/** Скаляр из результата лямбды для MAP/SCAN/BYROW: массив внутри ячейки — #CALC!. */
+function one(v: Val): CellValue {
+  if (!(v instanceof Matrix)) return v
+  if (v.rows === 1 && v.cols === 1) return v.get(0, 0)
+  return new FormulaError('CALC', 'Nested arrays are not supported')
+}
+
 function isErr(v: Val): boolean {
   const x = v instanceof Matrix && v.rows * v.cols === 1 ? v.get(0, 0) : v
   return x instanceof FormulaError
@@ -736,7 +806,17 @@ export const FUNCTIONS: Record<string, FormulaFunction> = reg([
 
   // ===== Логические =====
   {name: 'IF', category: 'logic', syntax: 'IF(condition, value_if_true, [value_if_false])', returns: 'pass', passArgs: [1, 2], lazy: (n, ctx) => {
-    const cond = toBoolean(scalar(ctx.arg(n[0])))
+    const c = ctx.arg(n[0])
+    if (isArr(c)) {
+      // =IF(A1:A5>2, "да", "нет") — по элементу условия
+      const yes = n[1] ? tryVal(ctx, n[1]) : true
+      const no = n[2] ? tryVal(ctx, n[2]) : false
+      return zipCells([c, yes, no], ([x, y, z]) => {
+        if (x instanceof FormulaError) return x
+        return toBoolean(x) ? y : z
+      })
+    }
+    const cond = toBoolean(scalar(c))
     if (cond) return n[1] ? ctx.arg(n[1]) : true
     return n[2] ? ctx.arg(n[2]) : false
   }},
@@ -748,10 +828,18 @@ export const FUNCTIONS: Record<string, FormulaFunction> = reg([
   }},
   {name: 'IFERROR', category: 'logic', syntax: 'IFERROR(value, value_if_error)', returns: 'pass', passArgs: [0], lazy: (n, ctx) => {
     const v = tryArg(ctx, n[0])
+    if (isArr(v)) {
+      const fb = tryVal(ctx, n[1], '')
+      return zipCells([v, fb], ([x, y]) => (x instanceof FormulaError ? y : x))
+    }
     return isErr(v) ? ctx.arg(n[1]) : v
   }},
   {name: 'IFNA', category: 'logic', syntax: 'IFNA(value, value_if_na)', returns: 'pass', passArgs: [0], lazy: (n, ctx) => {
     const v = tryArg(ctx, n[0])
+    if (isArr(v)) {
+      const fb = tryVal(ctx, n[1], '')
+      return zipCells([v, fb], ([x, y]) => (x instanceof FormulaError && x.code === 'NA' ? y : x))
+    }
     const x = v instanceof Matrix ? v.get(0, 0) : v
     return x instanceof FormulaError && x.code === 'NA' ? ctx.arg(n[1]) : v
   }},
@@ -775,6 +863,82 @@ export const FUNCTIONS: Record<string, FormulaFunction> = reg([
   {name: 'XOR', category: 'logic', syntax: 'XOR(logical1, …)', apply: a => flat(a).filter(v => v !== null && v !== '' && toBoolean(v)).length % 2 === 1},
   {name: 'TRUE', category: 'logic', syntax: 'TRUE()', apply: () => true},
   {name: 'FALSE', category: 'logic', syntax: 'FALSE()', apply: () => false},
+
+  {name: 'LET', category: 'logic', syntax: 'LET(name1, value1, [name2, value2], …, calculation)', returns: 'pass', lazy: (n, ctx) => {
+    if (n.length < 3 || n.length % 2 === 0) throw new FormulaError('VALUE', 'LET needs name/value pairs')
+    return ctx.ev.withScope(bind => {
+      for (let i = 0; i + 1 < n.length; i += 2) {
+        const nm = n[i]
+        if (nm.k !== 'name') throw new FormulaError('VALUE', 'Bad LET name')
+        bind(nm.name, tryVal(ctx, n[i + 1]))
+      }
+      return ctx.arg(n[n.length - 1])
+    })
+  }},
+  {name: 'LAMBDA', category: 'logic', syntax: 'LAMBDA([parameter1, …], calculation)', lazy: (n, ctx) => {
+    if (!n.length) throw new FormulaError('VALUE', 'LAMBDA needs a calculation')
+    const params = n.slice(0, -1).map(p => {
+      if (p.k !== 'name') throw new FormulaError('VALUE', 'Bad LAMBDA parameter')
+      return p.name
+    })
+    if (new Set(params.map(p => p.toUpperCase())).size !== params.length) {
+      throw new FormulaError('VALUE', 'Duplicate LAMBDA parameter')
+    }
+    return ctx.ev.lambda(params, n[n.length - 1])
+  }},
+  {name: 'ISOMITTED', category: 'logic', syntax: 'ISOMITTED(argument)', lazy: (n, ctx) =>
+    n[0]?.k === 'name' ? ctx.ev.isOmitted(n[0].name) : false},
+  {name: 'MAP', category: 'logic', syntax: 'MAP(array1, [array2], …, lambda)', apply: (a, ctx) => {
+    if (a.length < 2) throw new FormulaError('VALUE')
+    const f = lam(a[a.length - 1])
+    const arrays = a.slice(0, -1)
+    for (const x of arrays) if (x instanceof FormulaError) throw x
+    return zipCells(arrays, xs => one(call(ctx, f, ...xs)))
+  }},
+  {name: 'REDUCE', category: 'logic', syntax: 'REDUCE([initial_value], array, lambda)', apply: (a, ctx) => {
+    const f = lam(a[a.length - 1])
+    const arr = matrix(a.length >= 3 ? a[1] : a[0])
+    let acc: Val = a.length >= 3 && a[0] !== '' ? a[0] : 0
+    for (const v of arr.values()) acc = call(ctx, f, acc, v)
+    return acc
+  }},
+  {name: 'SCAN', category: 'logic', syntax: 'SCAN([initial_value], array, lambda)', apply: (a, ctx) => {
+    const f = lam(a[a.length - 1])
+    const arr = matrix(a.length >= 3 ? a[1] : a[0])
+    let acc: Val = a.length >= 3 && a[0] !== '' ? a[0] : 0
+    return Matrix.of(arr.toArray().map(line => line.map(v => {
+      acc = call(ctx, f, acc, v)
+      return one(acc)
+    })))
+  }},
+  {name: 'BYROW', category: 'logic', syntax: 'BYROW(array, lambda)', apply: (a, ctx) => {
+    const arr = matrix(a[0])
+    const f = lam(a[1])
+    const out: CellValue[][] = []
+    for (let r = 0; r < arr.rows; r++) out.push([one(call(ctx, f, arr.row(r)))])
+    return Matrix.of(out)
+  }},
+  {name: 'BYCOL', category: 'logic', syntax: 'BYCOL(array, lambda)', apply: (a, ctx) => {
+    const arr = matrix(a[0])
+    const f = lam(a[1])
+    const line: CellValue[] = []
+    for (let c = 0; c < arr.cols; c++) line.push(one(call(ctx, f, arr.col(c))))
+    return Matrix.of([line])
+  }},
+  {name: 'MAKEARRAY', category: 'logic', syntax: 'MAKEARRAY(rows, columns, lambda)', apply: (a, ctx) => {
+    const rows = int(a, 0)
+    const cols = int(a, 1)
+    if (rows < 1 || cols < 1) throw new FormulaError('VALUE')
+    if (rows * cols > 1000000) throw new FormulaError('NUM')
+    const f = lam(a[2])
+    const out: CellValue[][] = []
+    for (let r = 1; r <= rows; r++) {
+      const line: CellValue[] = []
+      for (let c = 1; c <= cols; c++) line.push(one(call(ctx, f, r, c)))
+      out.push(line)
+    }
+    return Matrix.of(out)
+  }},
 
   // ===== Текстовые =====
   {name: 'CONCAT', category: 'text', syntax: 'CONCAT(text1, …)', apply: a => flat(a).map(toText).join('')},
@@ -1017,18 +1181,29 @@ export const FUNCTIONS: Record<string, FormulaFunction> = reg([
     return table.get(row - 1, idx)
   }},
   {name: 'XLOOKUP', category: 'lookup', syntax: 'XLOOKUP(lookup_value, lookup_array, return_array, [if_not_found], [match_mode], [search_mode])', lazy: (n, ctx) => {
-    const value = scalar(ctx.arg(n[0]))
+    const first = ctx.arg(n[0])
     const look = matrix(ctx.arg(n[1]))
     const ret = matrix(ctx.arg(n[2]))
     const mode = n[4] ? Math.trunc(toNumber(scalar(ctx.arg(n[4])))) : 0
     const reverse = n[5] ? toNumber(scalar(ctx.arg(n[5]))) < 0 : false
     const vertical = look.cols === 1
-    const idx = xlookupIndex(look.values(), value, mode, reverse)
-    if (idx < 0) {
-      if (n[3]) return ctx.arg(n[3])
-      throw new FormulaError('NA')
+    const vec = look.values()
+    const find = (value: Scalar): Val => {
+      const idx = xlookupIndex(vec, value, mode, reverse)
+      if (idx < 0) {
+        if (n[3]) return ctx.arg(n[3])
+        throw new FormulaError('NA')
+      }
+      return vertical ? ret.row(idx) : ret.col(idx)
     }
-    return vertical ? ret.row(idx) : ret.col(idx)
+    // =XLOOKUP(D2:D5; …) — поиск каждого значения, результат разливается
+    if (isArr(first)) {
+      return zipCells([first], ([x]) => {
+        if (x instanceof FormulaError) return x
+        return one(find(x))
+      })
+    }
+    return find(scalar(first))
   }},
   {name: 'MATCH', category: 'lookup', syntax: 'MATCH(lookup_value, lookup_array, [match_type])', apply: a => {
     const value = scalar(a[0])
@@ -1362,12 +1537,39 @@ const ALIASES: Record<string, string> = {
   'QUARTILE.INC': 'QUARTILE', 'CEILING.PRECISE': 'CEILING.MATH', 'FLOOR.PRECISE': 'FLOOR.MATH'
 }
 // функции, результат которых может разлиться по соседним ячейкам
-const ARRAY_ALWAYS = ['SEQUENCE', 'RANDARRAY', 'TEXTSPLIT', 'OFFSET', 'INDIRECT']
+const ARRAY_ALWAYS = ['SEQUENCE', 'RANDARRAY', 'TEXTSPLIT', 'OFFSET', 'INDIRECT', 'MAP', 'SCAN',
+  'BYROW', 'BYCOL', 'MAKEARRAY']
 const ARRAY_ARGS = ['IF', 'IFS', 'IFERROR', 'IFNA', 'CHOOSE', 'SWITCH', 'INDEX', 'XLOOKUP',
+  'LET', 'LAMBDA', 'REDUCE',
   'TRANSPOSE', 'UNIQUE', 'SORT', 'SORTBY', 'FILTER', 'VSTACK', 'HSTACK', 'TOCOL', 'TOROW',
   'TAKE', 'DROP', 'CHOOSECOLS', 'CHOOSEROWS']
 for (const n of ARRAY_ALWAYS) if (FUNCTIONS[n]) FUNCTIONS[n].array = 'always'
 for (const n of ARRAY_ARGS) if (FUNCTIONS[n]) FUNCTIONS[n].array = 'args'
+
+// скалярные функции, которые поднимаются на массив целиком (=LEN(A1:A3), =ROUND(B2:B9*1.2;0))
+export const LIFT_ALL = [
+  'ABS', 'SIGN', 'SQRT', 'POWER', 'EXP', 'LN', 'LOG', 'LOG10', 'MOD', 'QUOTIENT', 'INT', 'TRUNC',
+  'ROUND', 'ROUNDUP', 'ROUNDDOWN', 'MROUND', 'CEILING', 'CEILING.MATH', 'FLOOR', 'FLOOR.MATH',
+  'EVEN', 'ODD', 'RANDBETWEEN', 'DEGREES', 'RADIANS', 'SIN', 'COS', 'TAN', 'ASIN', 'ACOS', 'ATAN',
+  'ATAN2', 'FACT', 'COMBIN', 'NOT',
+  'LEN', 'UPPER', 'LOWER', 'PROPER', 'TRIM', 'CLEAN', 'LEFT', 'RIGHT', 'MID', 'REPT', 'EXACT',
+  'FIND', 'SEARCH', 'SUBSTITUTE', 'REPLACE', 'TEXTBEFORE', 'TEXTAFTER', 'TEXT', 'VALUE',
+  'NUMBERVALUE', 'FIXED', 'CHAR', 'UNICHAR', 'CODE', 'T', 'CONCATENATE',
+  'DATE', 'TIME', 'DATEVALUE', 'TIMEVALUE', 'YEAR', 'MONTH', 'DAY', 'HOUR', 'MINUTE', 'SECOND',
+  'WEEKDAY', 'WEEKNUM', 'ISOWEEKNUM', 'EDATE', 'EOMONTH', 'DAYS', 'DATEDIF', 'YEARFRAC',
+  'ISBLANK', 'ISNUMBER', 'ISTEXT', 'ISNONTEXT', 'ISLOGICAL', 'ISERROR', 'ISERR', 'ISNA', 'ISEVEN',
+  'ISODD', 'N', 'PMT', 'FV', 'PV', 'NPER'
+]
+// функции с диапазонами, у которых поднимаются только скалярные аргументы
+export const LIFT_SOME: Record<string, number[] | ((i: number) => boolean)> = {
+  COUNTIF: [1], SUMIF: [1], AVERAGEIF: [1], LARGE: [1], SMALL: [1], PERCENTILE: [1], QUARTILE: [1],
+  RANK: [0], VLOOKUP: [0, 2], HLOOKUP: [0, 2], MATCH: [0], XMATCH: [0], XLOOKUP: [0],
+  NETWORKDAYS: [0, 1], WORKDAY: [0, 1], TEXTJOIN: [],
+  COUNTIFS: i => i % 2 === 1, SUMIFS: i => i > 0 && i % 2 === 0, AVERAGEIFS: i => i > 0 && i % 2 === 0,
+  MINIFS: i => i > 0 && i % 2 === 0, MAXIFS: i => i > 0 && i % 2 === 0
+}
+for (const n of LIFT_ALL) if (FUNCTIONS[n]) FUNCTIONS[n].lift = 'all'
+for (const [n, spec] of Object.entries(LIFT_SOME)) if (FUNCTIONS[n] && (typeof spec === 'function' || spec.length)) FUNCTIONS[n].lift = spec
 
 for (const [alias, target] of Object.entries(ALIASES)) {
   FUNCTIONS[alias] = {...FUNCTIONS[target], name: alias}

@@ -37,6 +37,23 @@ export class FormulaError extends Error {
   }
 }
 
+/**
+ * Функция LAMBDA как значение. Наследует ошибку #CALC!: если лямбда попала в ячейку
+ * без вызова, Excel показывает именно #CALC!.
+ */
+export class LambdaValue extends FormulaError {
+  constructor(
+    /** Имена параметров (в верхнем регистре). */
+    readonly params: string[],
+    /** Тело (узел AST). */
+    readonly body: unknown,
+    /** Замыкание: область видимости LET/LAMBDA, где лямбда создана. */
+    readonly scope: unknown
+  ) {
+    super('CALC', 'Lambda value')
+  }
+}
+
 /** Значение ячейки: скаляр или ошибка. */
 export type CellValue = Scalar | FormulaError
 

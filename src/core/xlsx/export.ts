@@ -3,10 +3,11 @@
 // типизированы (числа/даты/проценты/логика/ошибки), стили, форматы, размеры,
 // объединения, закрепление областей.
 
-import type {AppState, CFRule, CFStyle, CellRange, CellStyles, SheetState} from '@/redux/types'
+import type {AppState, CFRule, CFStyle, CellRange, CellStyles, ColumnFilter, SheetState} from '@/redux/types'
 import {createEvaluator, mayReturnArray} from '@core/formula/evaluator'
 import type {Evaluator} from '@core/formula/evaluator'
 import {parseFormula} from '@core/formula/parser'
+import type {Node} from '@core/formula/parser'
 import {colToLetters} from '@core/formula/cellRef'
 import {renameSheetInFormula} from '@core/formula/refShift'
 import {FormulaError, dateTextKind, parseDateText, parseNumberText, rawToValue} from '@core/formula/values'
@@ -19,6 +20,8 @@ import {cssToRgb} from '@core/xlsx/styles'
 import {toExcelStyle} from '@core/xlsx/styles'
 import type {DefaultFont} from '@core/xlsx/styles'
 import {CHART_H, CHART_W, chartXml, drawingXml} from '@core/xlsx/charts'
+import {customFiltersXml, isFilterActive} from '@core/format/filter'
+import {defaultThresholds, ICON_SETS} from '@core/format/icons'
 import type {ChartExport, ChartPlacement} from '@core/xlsx/charts'
 
 const DEFAULT_FONT: DefaultFont = {name: 'Calibri', size: 11}
@@ -35,8 +38,45 @@ const XLFN = new Set([
   'CEILING.MATH', 'FLOOR.MATH', 'STDEV.S', 'STDEV.P', 'VAR.S', 'VAR.P', 'MODE.SNGL', 'RANK.EQ',
   'PERCENTILE.INC', 'QUARTILE.INC', 'NUMBERVALUE', 'UNICHAR', 'XOR', 'CEILING.PRECISE', 'FLOOR.PRECISE',
   'SORTBY', 'RANDARRAY', 'VSTACK', 'HSTACK', 'TOCOL', 'TOROW', 'TAKE', 'DROP', 'CHOOSECOLS',
-  'CHOOSEROWS', 'TEXTSPLIT', 'ANCHORARRAY', 'SINGLE'
+  'CHOOSEROWS', 'TEXTSPLIT', 'ANCHORARRAY', 'SINGLE', 'LET', 'LAMBDA', 'ISOMITTED', 'MAP', 'REDUCE',
+  'SCAN', 'BYROW', 'BYCOL', 'MAKEARRAY'
 ])
+
+/** Имена параметров LET/LAMBDA в формуле (в файле они пишутся как _xlpm.x). */
+function lambdaParams(body: string): Set<string> {
+  const out = new Set<string>()
+  let root: Node
+  try {
+    root = parseFormula(body)
+  } catch {
+    return out
+  }
+  const walk = (n: Node): void => {
+    switch (n.k) {
+      case 'call':
+        if (n.name === 'LET') n.args.forEach((a, i) => i % 2 === 0 && i < n.args.length - 1 && a.k === 'name' && out.add(a.name.toUpperCase()))
+        if (n.name === 'LAMBDA') n.args.slice(0, -1).forEach(a => a.k === 'name' && out.add(a.name.toUpperCase()))
+        n.args.forEach(walk)
+        break
+      case 'invoke':
+        walk(n.fn)
+        n.args.forEach(walk)
+        break
+      case 'un': case 'pct': case 'ii':
+        walk(n.a)
+        break
+      case 'bin':
+        walk(n.a)
+        walk(n.b)
+        break
+      case 'array':
+        n.rows.forEach(r => r.forEach(walk))
+        break
+    }
+  }
+  walk(root)
+  return out
+}
 const XLWS = new Set(['SORT', 'FILTER'])
 
 const SPILL_REF = /((?:'(?:[^']|'')+'|[A-Za-zА-Яа-яЁёІіЇїЄєҐґ_][\wА-Яа-яЁёІіЇїЄєҐґ.]*)!)?(\$?[A-Za-z]{1,3}\$?\d+)#/g
@@ -74,10 +114,15 @@ function arrayOperators(body: string): string {
 /** Наш синтаксис формулы -> файловый: ';' -> ',', имена в верхний регистр, _xlfn. */
 export function toExcelFormula(source: string): string {
   const body = /[#@]/.test(source) ? arrayOperators(source) : source
+  const params = /LET|LAMBDA/i.test(body) ? lambdaParams(body) : new Set<string>()
   let out = ''
   let i = 0
+  // внутри {..} ';' — разделитель строк массива, он в файле тот же
+  let braces = 0
   while (i < body.length) {
     const ch = body[i]
+    if (ch === '{') braces++
+    else if (ch === '}') braces = Math.max(0, braces - 1)
     if (ch === '"') {
       const j = body.indexOf('"', i + 1)
       const end = j < 0 ? body.length : j + 1
@@ -97,7 +142,9 @@ export function toExcelFormula(source: string): string {
     if (m) {
       const word = m[0]
       const next = body[i + word.length]
-      if (next === '(') {
+      if (params.has(word.toUpperCase()) && next !== '!') {
+        out += '_xlpm.' + word // параметр LET/LAMBDA (и вызов f(3) лямбды из переменной)
+      } else if (next === '(') {
         const up = word.toUpperCase()
         out += (XLWS.has(up) ? '_xlfn._xlws.' : XLFN.has(up) ? '_xlfn.' : '') + up
       } else if (next === '!') {
@@ -110,7 +157,7 @@ export function toExcelFormula(source: string): string {
       i += word.length
       continue
     }
-    out += ch === ';' ? ',' : ch
+    out += ch === ';' && !braces ? ',' : ch
     i++
   }
   return out
@@ -204,9 +251,10 @@ interface SheetMeta {
   /** Адреса якорей динамических массивов (cm="1"). */
   dynamic: string[]
   /** Есть гистограммы (у ExcelJS битая ссылка на x14-расширение — вычищаем). */
-  dataBar: boolean
+  /** Гистограммы по приоритету: для x14-расширения (отрицательные значения и ось). */
+  dataBars: Array<{priority: number; negative: string}>
   /** Отборы автофильтра: номер столбца внутри диапазона -> значения. */
-  filters: Array<{colId: number; values: string[]}>
+  filters: Array<{colId: number; filter: ColumnFilter}>
   charts: Array<ChartExport & ChartPlacement>
   colSize: (i: number) => number
   rowSize: (i: number) => number
@@ -282,6 +330,15 @@ function cfRuleOut(rule: CFRule, g: CellRange, priority: number): any | null {
         type: 'dataBar', priority, cfvo: [{type: 'min'}, {type: 'max'}],
         color: {argb: 'FF' + (cssToRgb(rule.color) || '638EC6')}, gradient: true
       }
+    case 'iconSet': {
+      const n = ICON_SETS[rule.set].length
+      const th = rule.thresholds && rule.thresholds.length === n - 1 ? rule.thresholds : defaultThresholds(n)
+      const type = rule.kind === 'number' ? 'num' : rule.kind || 'percent'
+      return {
+        type: 'iconSet', priority, iconSet: rule.set, reverse: !!rule.reverse, showValue: rule.showValue !== false,
+        cfvo: [{type: 'percent', value: 0}, ...th.map(value => ({type, value}))]
+      }
+    }
     default:
       return null
   }
@@ -335,7 +392,7 @@ function writeSheet(
     display: SheetDisplay,
     sheetNames: Map<string, string>
 ): SheetMeta {
-  const meta: SheetMeta = {dynamic: [], dataBar: false, filters: [], charts: [], colSize: () => 0, rowSize: () => 0}
+  const meta: SheetMeta = {dynamic: [], dataBars: [], filters: [], charts: [], colSize: () => 0, rowSize: () => 0}
   // формулы ссылаются на имена листов, которые в файле могли поменяться (запрещённые символы)
   const fileFormula = (raw: string) => {
     let f = raw
@@ -422,7 +479,7 @@ function writeSheet(
   // условное форматирование: первое правило в списке — с наивысшим приоритетом
   ;(sheet.condFormats || []).forEach((cf, i) => {
     const rule = cfRuleOut(cf.rule, cf.range, i + 1)
-    if (cf.rule.type === 'dataBar') meta.dataBar = true
+    if (cf.rule.type === 'dataBar') meta.dataBars.push({priority: i + 1, negative: cssToRgb(cf.rule.negativeColor || '#FF0000') || 'FF0000'})
     if (rule) ws.addConditionalFormatting({ref: rangeAddr(cf.range), rules: [rule]})
   })
   // автофильтр (отборы дописываются в zip)
@@ -430,7 +487,7 @@ function writeSheet(
     const g = sheet.autoFilter.range
     ws.autoFilter = rangeAddr(g)
     for (const [c, f] of Object.entries(sheet.autoFilter.columns || {})) {
-      if (+c >= g.c1 && +c <= g.c2) meta.filters.push({colId: +c - g.c1, values: f.values})
+      if (+c >= g.c1 && +c <= g.c2 && isFilterActive(f)) meta.filters.push({colId: +c - g.c1, filter: f})
     }
   }
   // графики
@@ -450,11 +507,13 @@ function writeSheet(
       title: chart.title,
       sheetName: name,
       cat: lay.cat,
-      val: lay.val,
-      name: lay.name,
       labels: data.labels,
-      values: data.values,
-      seriesName: lay.name ? read(lay.name.r, lay.name.c).text : '',
+      series: lay.series.map((s, k) => ({
+        val: s.val,
+        name: s.name,
+        values: (data.series || [{values: data.values}])[k]?.values || [],
+        seriesName: s.name ? read(s.name.r, s.name.c).text : ''
+      })),
       // позиция карточки в листе: x/y от начала сетки (без шапок)
       x: typeof chart.x === 'number' ? Math.max(0, chart.x - 46) : 60 + (i % 2) * 350,
       y: typeof chart.y === 'number' ? Math.max(0, chart.y - 22) : 60 + Math.floor(i / 2) * 250,
@@ -546,6 +605,35 @@ function freeRid(rels: string | null, prefix: string): string {
  * Дописывает в zip то, чего не умеет ExcelJS: имена книги, метаданные динамических
  * массивов (cm="1"), отборы автофильтра и графики.
  */
+const X14 = 'http://schemas.microsoft.com/office/spreadsheetml/2009/9/main'
+
+/**
+ * x14-расширение гистограмм (Excel 2010+): без него Excel рисует отрицательные значения
+ * короткими положительными полосами, без оси и красного цвета.
+ */
+function dataBarExt(xml: string, bars: SheetMeta['dataBars'], sheetNo: number): string {
+  const exts: string[] = []
+  xml = xml.replace(/<conditionalFormatting sqref="([^"]+)">([\s\S]*?)<\/conditionalFormatting>/g, (all, sqref: string, inner: string) => {
+    const body = inner.replace(/<cfRule type="dataBar" priority="(\d+)"([^>]*)>([\s\S]*?)<\/cfRule>/g, (m, pr: string, attrs: string, rule: string) => {
+      const bar = bars.find(b => b.priority === +pr)
+      if (!bar) return m
+      const id = `{4A3C1D2E-0000-4000-8000-${(sheetNo * 10000 + +pr).toString(16).toUpperCase().padStart(12, '0')}}`
+      exts.push(`<x14:conditionalFormatting xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main">` +
+        `<x14:cfRule type="dataBar" id="${id}"><x14:dataBar minLength="0" maxLength="100" gradient="1" axisPosition="automatic">` +
+        `<x14:cfvo type="autoMin"/><x14:cfvo type="autoMax"/><x14:negativeFillColor rgb="FF${bar.negative}"/>` +
+        `<x14:axisColor rgb="FF000000"/></x14:dataBar></x14:cfRule><xm:sqref>${sqref}</xm:sqref></x14:conditionalFormatting>`)
+      const clean = rule.replace(/<extLst>[\s\S]*?<\/extLst>/, '')
+      return `<cfRule type="dataBar" priority="${pr}"${attrs}>${clean}<extLst><ext uri="{B025F937-C7B1-47D3-B67F-A62EFF666E3E}" xmlns:x14="${X14}"><x14:id>${id}</x14:id></ext></extLst></cfRule>`
+    })
+    return body === inner ? all : `<conditionalFormatting sqref="${sqref}">${body}</conditionalFormatting>`
+  })
+  if (!exts.length) return xml
+  const block = `<ext uri="{78C0D931-6437-407d-A8EE-F0AAD7539E65}" xmlns:x14="${X14}"><x14:conditionalFormattings>${exts.join('')}</x14:conditionalFormattings></ext>`
+  // extLst листа — последний элемент worksheet
+  if (/<\/extLst>\s*<\/worksheet>\s*$/.test(xml)) return xml.replace(/<\/extLst>(\s*<\/worksheet>\s*)$/, block + '</extLst>$1')
+  return xml.replace(/<\/worksheet>\s*$/, `<extLst>${block}</extLst></worksheet>`)
+}
+
 async function postProcess(
     buf: ArrayBuffer,
     metas: SheetMeta[],
@@ -554,7 +642,7 @@ async function postProcess(
   const needCharts = metas.some(m => m.charts.length)
   const needDynamic = metas.some(m => m.dynamic.length)
   const needFilters = metas.some(m => m.filters.length)
-  const needFix = metas.some(m => m.dataBar)
+  const needFix = metas.some(m => m.dataBars.length)
   if (!names.length && !needCharts && !needDynamic && !needFilters && !needFix) return buf
   const JSZip = (await import('jszip')).default
   const zip = await JSZip.loadAsync(buf)
@@ -597,12 +685,17 @@ async function postProcess(
     let xml = await zip.file(path)!.async('string')
     // гистограмма в формате Excel 2007 — без пустой ссылки на x14-расширение
     xml = xml.replace(/<extLst><ext uri="\{B025F937-C7B1-47D3-B67F-A62EFF666E3E\}"[^>]*><x14:id\s*\/><\/ext><\/extLst>/g, '')
+    if (meta.dataBars.length) xml = dataBarExt(xml, meta.dataBars, i)
     for (const a of meta.dynamic) {
       xml = xml.replace(new RegExp(`<c r="${a}"(?![^>]*\\scm=)`), `<c r="${a}" cm="1"`)
     }
     if (meta.filters.length) {
-      const cols = meta.filters.map(f => `<filterColumn colId="${f.colId}"><filters${f.values.includes('') ? ' blank="1"' : ''}>` +
-        f.values.filter(v => v !== '').map(v => `<filter val="${escXml(v)}"/>`).join('') + '</filters></filterColumn>').join('')
+      const cols = meta.filters.map(({colId, filter: f}) => {
+        if (f.custom?.items.length) return `<filterColumn colId="${colId}">${customFiltersXml(f.custom)}</filterColumn>`
+        const values = f.values || []
+        return `<filterColumn colId="${colId}"><filters${values.includes('') ? ' blank="1"' : ''}>` +
+          values.filter(v => v !== '').map(v => `<filter val="${escXml(v)}"/>`).join('') + '</filters></filterColumn>'
+      }).join('')
       xml = xml.replace(/<autoFilter ref="([^"]+)"\s*\/>/, `<autoFilter ref="$1">${cols}</autoFilter>`)
     }
     if (meta.charts.length) {

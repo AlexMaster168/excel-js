@@ -615,6 +615,32 @@ $cell-font: Calibri, Carlito, 'Segoe UI', Roboto, Arial, sans-serif;
     pointer-events: none;
   }
 
+  .cf-axis {
+    position: absolute;
+    top: 1px;
+    bottom: 1px;
+    border-left: 1px dashed #333;
+    pointer-events: none;
+  }
+
+  .cf-icon {
+    position: absolute;
+    left: 3px;
+    top: 50%;
+    width: 16px;
+    height: 16px;
+    margin-top: -8px;
+    pointer-events: none;
+
+    svg {
+      display: block;
+    }
+  }
+
+  .cell.has-icon .cv {
+    padding-left: 18px;
+  }
+
   .cell .cv {
     position: relative;
   }
@@ -671,6 +697,36 @@ $cell-font: Calibri, Carlito, 'Segoe UI', Roboto, Arial, sans-serif;
     &:disabled {
       color: #aaa;
       cursor: default;
+    }
+  }
+
+  .filter-pop__chev {
+    margin-left: auto;
+  }
+
+  &__ops {
+    display: flex;
+    flex-direction: column;
+    margin: 2px 0 4px 24px;
+    padding-left: 6px;
+    border-left: 2px solid $accent-light;
+
+    &[hidden] {
+      display: none;
+    }
+  }
+
+  &__op {
+    padding: 4px 6px;
+    border: none;
+    border-radius: 4px;
+    background: none;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+
+    &:hover {
+      background: $accent-light;
     }
   }
 

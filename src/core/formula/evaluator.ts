@@ -7,10 +7,12 @@
 import {parseFormula, OPEN_END} from '@core/formula/parser'
 import type {Node} from '@core/formula/parser'
 import {FUNCTIONS} from '@core/formula/functions'
+import type {FormulaFunction} from '@core/formula/functions'
 import {Matrix} from '@core/formula/matrix'
 import type {Val} from '@core/formula/matrix'
 import {
   FormulaError,
+  LambdaValue,
   compareValues,
   formatValue,
   rawToValue,
@@ -54,6 +56,79 @@ export interface SpillRange {
   c2: number
 }
 
+/** Область видимости LET/LAMBDA: имя (в верхнем регистре) -> значение. */
+class Scope {
+  readonly vars = new Map<string, Val>()
+  readonly omitted = new Set<string>()
+  constructor(readonly parent: Scope | null) {}
+
+  lookup(name: string): Val | undefined {
+    for (let s: Scope | null = this; s; s = s.parent) {
+      if (s.vars.has(name)) return s.vars.get(name)
+    }
+    return undefined
+  }
+
+  isOmitted(name: string): boolean {
+    for (let s: Scope | null = this; s; s = s.parent) {
+      if (s.vars.has(name)) return s.omitted.has(name)
+    }
+    return false
+  }
+}
+
+/** Глубина рекурсии лямбд (именованная лямбда может вызывать саму себя). */
+const MAX_LAMBDA_DEPTH = 300
+
+type LiftSpec = 'all' | number[] | ((i: number) => boolean)
+
+/** Поднимается ли функция на массив по аргументу i. */
+export function liftsArg(fn: {lift?: LiftSpec}, i: number): boolean {
+  const l = fn.lift
+  if (!l) return false
+  if (l === 'all') return true
+  return Array.isArray(l) ? l.includes(i) : l(i)
+}
+
+/**
+ * «Подъём» скалярной функции на массив, как в Excel 365: =LEN(A1:A3) разливается
+ * в три значения. Массивы в скалярных позициях растягиваются друг к другу (1xN, Nx1).
+ */
+function liftCall(fn: FormulaFunction, args: Val[], ctx: CallContext): Matrix | null {
+  let rows = 0
+  let cols = 0
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]
+    if (a instanceof Matrix && a.rows * a.cols > 1 && liftsArg(fn, i)) {
+      rows = Math.max(rows, a.rows)
+      cols = Math.max(cols, a.cols)
+    }
+  }
+  if (!rows) return null
+  const pick = (a: Val, r: number, c: number): Val => {
+    if (!(a instanceof Matrix)) return a
+    const rr = a.rows === 1 ? 0 : r
+    const cc = a.cols === 1 ? 0 : c
+    return rr < a.rows && cc < a.cols ? a.get(rr, cc) : new FormulaError('NA')
+  }
+  const out: CellValue[][] = []
+  for (let r = 0; r < rows; r++) {
+    const line: CellValue[] = []
+    for (let c = 0; c < cols; c++) {
+      const one = args.map((a, i) => (liftsArg(fn, i) && a instanceof Matrix && a.rows * a.cols > 1 ? pick(a, r, c) : a))
+      try {
+        const v = fn.apply!(one, ctx)
+        line.push(v instanceof Matrix ? (v.rows && v.cols ? v.get(0, 0) : new FormulaError('CALC')) : v)
+      } catch (e) {
+        if (!(e instanceof FormulaError)) throw e
+        line.push(e)
+      }
+    }
+    out.push(line)
+  }
+  return Matrix.of(out)
+}
+
 /** Может ли выражение вернуть массив (кандидат на разлив). */
 export function mayReturnArray(node: Node, names?: (n: string) => string | undefined, depth = 0): boolean {
   if (depth > 20) return false
@@ -76,9 +151,14 @@ export function mayReturnArray(node: Node, names?: (n: string) => string | undef
         return false
       }
     }
+    case 'invoke':
+      return true
     case 'call': {
       const fn = FUNCTIONS[node.name]
-      if (!fn?.array) return false
+      // вызов именованной лямбды: результат заранее неизвестен
+      if (!fn) return names?.(node.name) !== undefined
+      if (fn.lift && node.args.some((a, i) => liftsArg(fn, i) && mayReturnArray(a, names, depth + 1))) return true
+      if (!fn.array) return false
       if (fn.array === 'always') return true
       return node.args.some(a => mayReturnArray(a, names, depth + 1))
     }
@@ -109,6 +189,9 @@ export class Evaluator {
   /** Очередь непросчитанных кандидатов на разлив по листам. */
   private queue = new Map<number, {list: Array<[number, number]>; pos: number}>()
   private names = new Set<string>()
+  /** Текущая область LET/LAMBDA (null — на уровне ячейки). */
+  private scope: Scope | null = null
+  private depth = 0
 
   constructor(readonly src: WorkbookSource) {}
 
@@ -141,6 +224,9 @@ export class Evaluator {
     }
     this.visiting.add(key)
     let result: CellValue
+    // переменные LET вызывающей формулы в другой ячейке не видны
+    const outer = this.scope
+    this.scope = null
     try {
       const v = this.evalNode(parseFormula(body), sheet, row, col)
       if (v instanceof Matrix && (v.rows > 1 || v.cols > 1)) {
@@ -154,6 +240,7 @@ export class Evaluator {
       result = e instanceof FormulaError ? e : new FormulaError('ERROR', String(e))
     } finally {
       this.visiting.delete(key)
+      this.scope = outer
     }
     // циклическую ссылку не кэшируем внутри цикла — иначе «застрянет» частичный результат
     this.memo.set(key, result)
@@ -309,6 +396,10 @@ export class Evaluator {
         return this.rangeMatrix(s, node.r1, node.c1, node.r2, node.c2)
       }
       case 'name': {
+        if (this.scope) {
+          const local = this.scope.lookup(node.name.toUpperCase())
+          if (local !== undefined) return local
+        }
         const body = this.src.name?.(node.name)
         if (body === undefined) {
           throw new FormulaError('NAME', `Unknown name: ${node.name}`)
@@ -316,10 +407,13 @@ export class Evaluator {
         const up = node.name.toUpperCase()
         if (this.names.has(up)) throw new FormulaError('CIRC', `Circular name ${node.name}`)
         this.names.add(up)
+        const outer = this.scope
+        this.scope = null
         try {
           return this.evalNode(parseFormula(body), sheet, row, col)
         } finally {
           this.names.delete(up)
+          this.scope = outer
         }
       }
       case 'spill': {
@@ -361,9 +455,20 @@ export class Evaluator {
         const b = this.evalNode(node.b, sheet, row, col)
         return map2(a, b, binOp(node.op))
       }
+      case 'invoke': {
+        const f = this.evalNode(node.fn, sheet, row, col)
+        if (!(f instanceof LambdaValue)) throw f instanceof FormulaError ? f : new FormulaError('VALUE', 'Not a function')
+        return this.invoke(f, this.evalArgs(node.args, sheet, row, col), sheet, row, col, node.args)
+      }
       case 'call': {
         const fn = FUNCTIONS[node.name]
         if (!fn) {
+          // переменная LET или именованный диапазон, содержащие LAMBDA
+          let f = this.scope?.lookup(node.name)
+          if (f === undefined && this.src.name?.(node.name) !== undefined) {
+            f = this.evalNode({k: 'name', name: node.name}, sheet, row, col)
+          }
+          if (f instanceof LambdaValue) return this.invoke(f, this.evalArgs(node.args, sheet, row, col), sheet, row, col, node.args)
           throw new FormulaError('NAME', `Unknown function: ${node.name}`)
         }
         const ctx: CallContext = {
@@ -373,16 +478,75 @@ export class Evaluator {
         if (fn.lazy) {
           return fn.lazy(node.args, ctx)
         }
-        const args = node.args.map(n => {
-          try {
-            return this.evalNode(n, sheet, row, col)
-          } catch (e) {
-            if (e instanceof FormulaError) return e
-            throw e
-          }
-        })
+        const args = this.evalArgs(node.args, sheet, row, col)
+        if (fn.lift) {
+          const lifted = liftCall(fn, args, ctx)
+          if (lifted) return lifted
+        }
         return fn.apply!(args, ctx)
       }
+    }
+  }
+
+  private evalArgs(nodes: Node[], sheet: number, row: number, col: number): Val[] {
+    return nodes.map(n => {
+      try {
+        return this.evalNode(n, sheet, row, col)
+      } catch (e) {
+        if (e instanceof FormulaError) return e
+        throw e
+      }
+    })
+  }
+
+  // ---------------- LET / LAMBDA ----------------
+
+  /** Выполняет f в новой области; bind добавляет в неё переменную. */
+  withScope<T>(f: (bind: (name: string, v: Val) => void) => T): T {
+    const outer = this.scope
+    const sc = new Scope(outer)
+    this.scope = sc
+    try {
+      return f((name, v) => {
+        sc.vars.set(name.toUpperCase(), v)
+      })
+    } finally {
+      this.scope = outer
+    }
+  }
+
+  /** Лямбда-значение с замыканием на текущую область. */
+  lambda(params: string[], body: Node): LambdaValue {
+    return new LambdaValue(params.map(p => p.toUpperCase()), body, this.scope)
+  }
+
+  /** Пропущен ли параметр лямбды (ISOMITTED). */
+  isOmitted(name: string): boolean {
+    return !!this.scope?.isOmitted(name.toUpperCase())
+  }
+
+  /**
+   * Вызов лямбды в контексте ячейки (sheet,row,col). nodes — узлы аргументов,
+   * чтобы отличить пропущенный аргумент f(1,) от пустой строки.
+   */
+  invoke(f: LambdaValue, args: Val[], sheet: number, row: number, col: number, nodes?: Node[]): Val {
+    if (args.length > f.params.length) throw new FormulaError('VALUE', 'Too many arguments')
+    if (this.depth >= MAX_LAMBDA_DEPTH) throw new FormulaError('NUM', 'Recursion is too deep')
+    const sc = new Scope(f.scope as Scope | null)
+    f.params.forEach((p, i) => {
+      const n = nodes?.[i]
+      const missing = i >= args.length || (n?.k === 'str' && n.v === '' && args[i] === '')
+      sc.vars.set(p, missing ? '' : args[i])
+      if (missing) sc.omitted.add(p)
+    })
+    const outer = this.scope
+    this.scope = sc
+    this.depth++
+    try {
+      return this.evalNode(f.body as Node, sheet, row, col)
+    } finally {
+      this.depth--
+      this.scope = outer
     }
   }
 }
