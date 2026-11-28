@@ -105,7 +105,9 @@ export interface TableObject {
   range: CellRange
 }
 
-export type ChartType = 'bar' | 'line' | 'pie' | 'area' | 'scatter' | 'doughnut'
+export type ChartType = 'bar' | 'hbar' | 'line' | 'pie' | 'area' | 'scatter' | 'doughnut'
+/** Накопление: суммы или нормированное к 100 %. */
+export type ChartStack = 'stacked' | 'percent'
 
 /** График-объект внутри листа, строится по диапазону. x/y — позиция карточки. */
 export interface ChartObject {
@@ -117,6 +119,8 @@ export interface ChartObject {
   y?: number
   /** Индексы серий на вспомогательной оси (у гистограммы они рисуются линией). */
   secondary?: number[]
+  /** Накопление у гистограммы, линейчатой и диаграммы с областями. */
+  stack?: ChartStack
 }
 
 /** Группа спарклайнов: графики в ячейках location по строкам/столбцам source. */
@@ -136,6 +140,8 @@ export interface SparklineGroup {
 }
 
 export type PivotAgg = 'sum' | 'count' | 'average' | 'max' | 'min'
+export type PivotShow = 'total' | 'col' | 'row'
+export type DateUnit = 'years' | 'quarters' | 'months'
 
 /**
  * Сводная таблица. Результат записывается в ячейки листа (на него можно ссылаться
@@ -148,12 +154,20 @@ export interface PivotTable {
   source: {sheet: string; range: CellRange}
   /** Левый верхний угол на листе сводной. */
   at: {r: number; c: number}
-  /** Поля строк и столбцов — номера столбцов источника (0 — первый). */
+  /**
+   * Поля строк и столбцов — номера полей: сначала столбцы источника (0 — первый),
+   * затем поля групп дат из groups (как в кэше Excel).
+   */
   rows: number[]
   cols: number[]
-  values: Array<{field: number; agg: PivotAgg}>
-  /** Фильтр отчёта: оставить строки, где поле равно одному из значений. */
+  /** Значения; show — дополнительное вычисление: доля от общего итога, итога столбца или строки. */
+  values: Array<{field: number; agg: PivotAgg; show?: PivotShow}>
+  /** Фильтр отчёта: оставить строки, где поле равно одному из значений (пусто — все). */
   filters?: Array<{field: number; values: string[]}>
+  /** Группы дат: поле источника по годам, кварталам или месяцам — новые поля после исходных. */
+  groups?: Array<{field: number; by: DateUnit}>
+  /** Подписи последнего построения (для записи живой сводной в файл). */
+  names?: {fields: string[]; captions: string[]; items: Record<number, string[]>; values?: string}
   /** Область последнего вывода (очищается при обновлении). */
   area?: CellRange
 }
@@ -360,6 +374,7 @@ export interface AddChartData {
   type: ChartType
   title: string
   range: CellRange
+  stack?: ChartStack
 }
 
 export interface MoveChartData {

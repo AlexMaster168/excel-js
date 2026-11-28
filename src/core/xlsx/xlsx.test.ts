@@ -255,7 +255,11 @@ describe('xlsx: функции Excel туда и обратно', () => {
       {id: 'a', type: 'bar', title: 'Комбо', range: {r1: 0, c1: 0, r2: 3, c2: 2}, x: 600, y: 30, secondary: [1]},
       {id: 'b', type: 'area', title: 'Области', range: {r1: 0, c1: 0, r2: 3, c2: 1}, x: 600, y: 300},
       {id: 'c', type: 'doughnut', title: 'Кольцо', range: {r1: 0, c1: 0, r2: 3, c2: 1}, x: 950, y: 30},
-      {id: 'd', type: 'scatter', title: 'Точки', range: {r1: 0, c1: 1, r2: 3, c2: 2}, x: 950, y: 300}
+      {id: 'd', type: 'scatter', title: 'Точки', range: {r1: 0, c1: 1, r2: 3, c2: 2}, x: 950, y: 300},
+      {id: 'e', type: 'bar', title: 'Накопление', range: {r1: 0, c1: 0, r2: 3, c2: 2}, x: 1300, y: 30, stack: 'stacked'},
+      {id: 'f', type: 'hbar', title: 'Линейчатая 100%', range: {r1: 0, c1: 0, r2: 3, c2: 2}, x: 1300, y: 300, stack: 'percent'},
+      {id: 'g', type: 'area', title: 'Области накопл.', range: {r1: 0, c1: 0, r2: 3, c2: 2}, x: 1650, y: 30, stack: 'stacked'},
+      {id: 'h', type: 'hbar', title: 'Линейчатая', range: {r1: 0, c1: 0, r2: 3, c2: 1}, x: 1650, y: 300}
     ]
     s.autoFilter = {range: {r1: 0, c1: 0, r2: 3, c2: 4}, columns: {
       0: {color: {kind: 'fill', color: '#FFFF00'}},
@@ -280,12 +284,59 @@ describe('xlsx: функции Excel туда и обратно', () => {
     }
     const res = await parseSpreadsheetFile(new File([buf], 'book.xlsx'))
     const t = res.sheets[0]
-    expect(t.charts.map(c => [c.type, c.secondary ?? null])).toEqual([['bar', [1]], ['area', null], ['doughnut', null], ['scatter', null]])
+    expect(t.charts.map(c => [c.type, c.secondary ?? null, c.stack ?? null])).toEqual([
+      ['bar', [1], null], ['area', null, null], ['doughnut', null, null], ['scatter', null, null],
+      ['bar', null, 'stacked'], ['hbar', null, 'percent'], ['area', null, 'stacked'], ['hbar', null, null]
+    ])
     expect(t.autoFilter!.columns).toEqual(s.autoFilter.columns)
     expect(t.sparklines).toEqual([{...s.sparklines[0], id: 'spk0'}])
-    const p = res.sheets[1].pivots![0]
+    const {names, ...p} = res.sheets[1].pivots![0]
     expect({...p, id: 'p1'}).toEqual(pivot)
+    expect(names!.fields).toEqual(['Месяц', 'Выручка', 'Маржа', 'Дата', 'Регион'])
     expect(res.sheets[1].dataState['6:1']).toBe('600')
+  })
+
+  it('сводная: группы дат, фильтр отчёта, доли, два поля столбцов — живой в файл и обратно', async () => {
+    const s = sheetWith({
+      '0:0': 'Регион', '0:1': 'Товар', '0:2': 'Размер', '0:3': 'Дата', '0:4': 'Сумма',
+      '1:0': 'Север', '1:1': 'Чай', '1:2': 'S', '1:3': '45672', '1:4': '30',
+      '2:0': 'Юг', '2:1': 'Кофе', '2:2': 'L', '2:3': '45698', '2:4': '50',
+      '3:0': 'Север', '3:1': 'Кофе', '3:2': 'S', '3:3': '46027', '3:4': '25'
+    }, 'Данные')
+    for (let r = 1; r <= 3; r++) s.stylesState[`${r}:3`] = {numFmt: 'dd.mm.yyyy'}
+    const pv = sheetWith({}, 'Сводная')
+    const names = {
+      fields: ['Регион', 'Товар', 'Размер', 'Дата', 'Сумма', 'Годы (Дата)', 'Месяцы (Дата)'],
+      captions: ['Сумма по полю Сумма', 'Сумма по полю Сумма2'],
+      items: {5: ['2025', '2026'], 6: ['янв', 'фев', 'мар', 'апр', 'май', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек']}
+    }
+    const pivot = {
+      id: 'p2', name: 'Сводная2', source: {sheet: 'Данные', range: {r1: 0, c1: 0, r2: 3, c2: 4}}, at: {r: 0, c: 0},
+      rows: [5, 6], cols: [1, 2],
+      values: [{field: 4, agg: 'sum' as const}, {field: 4, agg: 'sum' as const, show: 'total' as const}],
+      filters: [{field: 0, values: ['Север']}],
+      groups: [{field: 3, by: 'years' as const}, {field: 3, by: 'months' as const}],
+      area: {r1: 0, c1: 0, r2: 12, c2: 15}, names
+    }
+    pv.pivots = [pivot]
+    pv.dataState = {'0:0': 'Регион', '0:1': 'Север'}
+    const buf = await exportXlsxBuffer(doc(s, pv))
+    if (process.env.DUMP_XLSX3) {
+      const {writeFileSync} = await import('node:fs')
+      writeFileSync(process.env.DUMP_XLSX3, new Uint8Array(buf))
+    }
+    const res = await parseSpreadsheetFile(new File([buf], 'book.xlsx'))
+    const p = res.sheets[1].pivots![0]
+    // в кэше группы идут от мелкой единицы к крупной (как у Excel): месяцы, затем годы
+    expect(p.groups).toEqual([{field: 3, by: 'months'}, {field: 3, by: 'years'}])
+    expect(p.rows).toEqual([6, 5])
+    expect(p.cols).toEqual([1, 2])
+    expect(p.values).toEqual(pivot.values)
+    expect(p.filters).toEqual([{field: 0, values: ['Север']}])
+    expect(p.at).toEqual({r: 0, c: 0})
+    expect(p.names!.fields).toEqual(['Регион', 'Товар', 'Размер', 'Дата', 'Сумма', 'Месяцы (Дата)', 'Годы (Дата)'])
+    expect(p.names!.items[5]).toEqual(names.items[6])
+    expect(p.names!.captions).toEqual(names.captions)
   })
 
   it('значки, отрицательные гистограммы, условия фильтра, LET/LAMBDA и именованная лямбда', async () => {

@@ -68,6 +68,8 @@ describe('сводная таблица', () => {
       filters: [{field: 1, values: ['Чай']}]
     }, read, labels)
     expect(vals(g)).toEqual([
+      ['Товар', 'Чай'],
+      [],
       [null, 'Values', null, null],
       ['Регион', 'average:Сумма', 'min:Сумма', 'max:Сумма'],
       ['Север', 8.5, 7, 10],

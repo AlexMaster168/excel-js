@@ -2,7 +2,7 @@
 // Чистые функции: на входе подписи + серии чисел, на выходе разметка <svg>.
 // Шкала честная: отрицательные значения уходят ниже нуля, деления «круглые».
 
-import type {ChartType} from '@/redux/types'
+import type {ChartStack, ChartType} from '@/redux/types'
 
 export interface ChartData {
   labels: string[]
@@ -17,6 +17,8 @@ export interface ChartData {
 export interface ChartOptions {
   /** Индексы серий на вспомогательной (правой) оси. */
   secondary?: number[]
+  /** Накопление (гистограмма, линейчатая, с областями): stacked — суммы, percent — доли 100 %. */
+  stack?: ChartStack
   /** Текст для пустой круговой диаграммы. */
   empty?: string
 }
@@ -45,6 +47,7 @@ function escapeText(s: string): string {
 /** Короткая подпись значения для осей. */
 function fmt(n: number): string {
   if (!isFinite(n)) return '0'
+  if (Object.is(n, -0)) n = 0
   const a = Math.abs(n)
   if (a >= 1e6) return r2(n / 1e6) + 'M'
   if (a >= 1000) return r2(n / 1000) + 'k'
@@ -96,17 +99,46 @@ function legend(series: Series[], secondary: Set<number>): string {
   }).join('')
 }
 
+const pctFmt = (n: number) => `${Math.round(n * 100)}%`
+
+/**
+ * Накопленные отрезки: seg[k][j] = [низ, верх] серии k в категории j. Положительные
+ * копятся вверх, отрицательные вниз; percent — доли от суммы модулей категории.
+ */
+export function stackSegments(series: Series[], n: number, percent: boolean): Array<Array<[number, number]>> {
+  const out = series.map(() => [] as Array<[number, number]>)
+  for (let j = 0; j < n; j++) {
+    const total = percent ? series.reduce((a, s) => a + Math.abs(isFinite(s.values[j]) ? s.values[j] : 0), 0) || 1 : 1
+    let pos = 0
+    let neg = 0
+    series.forEach((s, k) => {
+      const v = (isFinite(s.values[j]) ? s.values[j] : 0) / total
+      if (v >= 0) {
+        out[k][j] = [pos, pos + v]
+        pos += v
+      } else {
+        out[k][j] = [neg + v, neg]
+        neg += v
+      }
+    })
+  }
+  return out
+}
+
+const segMin = (segs: Array<Array<[number, number]>>) => Math.min(0, ...segs.flat().map(x => x[0]))
+const segMax = (segs: Array<Array<[number, number]>>) => Math.max(0, ...segs.flat().map(x => x[1]))
+
 /** Ось Y: линии сетки, подписи делений, линия нуля. side: left|right. */
-function yAxis(box: Box, sc: {lo: number; hi: number; step: number}, side: 'left' | 'right'): string {
+function yAxis(box: Box, sc: {lo: number; hi: number; step: number}, side: 'left' | 'right', label: (n: number) => string = fmt): string {
   const y = (v: number) => box.y + box.h - ((v - sc.lo) / (sc.hi - sc.lo)) * box.h
   let out = ''
   for (let v = sc.lo, k = 0; v <= sc.hi + sc.step / 2 && k < 20; v += sc.step, k++) {
     const yy = r2(y(v))
     if (side === 'left') {
       out += `<line x1="${box.x}" y1="${yy}" x2="${box.x + box.w}" y2="${yy}" stroke="${Math.abs(v) < sc.step / 1e6 ? '#adb5bd' : '#f1f3f5'}" stroke-width="1"/>`
-      out += `<text x="${box.x - 4}" y="${r2(yy + 3)}" text-anchor="end" font-size="9" fill="#868e96">${escapeText(fmt(v))}</text>`
+      out += `<text x="${box.x - 4}" y="${r2(yy + 3)}" text-anchor="end" font-size="9" fill="#868e96">${escapeText(label(v))}</text>`
     } else {
-      out += `<text x="${box.x + box.w + 4}" y="${r2(yy + 3)}" text-anchor="start" font-size="9" fill="#868e96">${escapeText(fmt(v))}</text>`
+      out += `<text x="${box.x + box.w + 4}" y="${r2(yy + 3)}" text-anchor="start" font-size="9" fill="#868e96">${escapeText(label(v))}</text>`
     }
   }
   if (side === 'left') {
@@ -143,7 +175,14 @@ function renderCartesian(type: 'bar' | 'line' | 'area', data: ChartData, opts: C
   const second = series.filter((_, i) => sec.has(i))
   const box = plotBox(multi, sec.size > 0)
   const n = data.values.length || 1
-  const sc = niceScale(minOf(primary), maxOf(primary))
+  // накопление: столбцы основной оси (у гистограммы) или все области основной оси
+  const stack = multi && (type === 'bar' || type === 'area') ? opts.stack : undefined
+  const percent = stack === 'percent'
+  const stackIdx = stack ? series.map((_, i) => i).filter(i => !sec.has(i)) : []
+  const segs = stack ? stackSegments(stackIdx.map(i => series[i]), n, percent) : []
+  const sc = stack
+    ? percent ? niceScale(segMin(segs) < -1e-9 ? -1 : 0, 1) : niceScale(segMin(segs), segMax(segs))
+    : niceScale(minOf(primary), maxOf(primary))
   const sc2 = sec.size ? niceScale(minOf(second), maxOf(second)) : sc
   const yOf = (s: typeof sc) => (v: number) => box.y + box.h - ((v - s.lo) / (s.hi - s.lo)) * box.h
   const y1 = yOf(sc)
@@ -152,7 +191,18 @@ function renderCartesian(type: 'bar' | 'line' | 'area', data: ChartData, opts: C
   let body = ''
   // столбцы: только серии основной оси (на вспомогательной гистограмма рисуется линией — комбинированная)
   const barSeries = type === 'bar' ? series.map((s, i) => ({s, i})).filter(x => !sec.has(x.i)) : []
-  if (barSeries.length) {
+  if (barSeries.length && stack) {
+    const barW = Math.max(2, slot * 0.6)
+    barSeries.forEach(({s, i}, k) => {
+      s.values.forEach((v, j) => {
+        const [lo, hi] = segs[k][j]
+        const x = box.x + slot * j + (slot - barW) / 2
+        const shown = percent ? ` (${pctFmt(hi - lo)})` : ''
+        body += `<rect x="${r2(x)}" y="${r2(y1(hi))}" width="${r2(barW)}" height="${r2(Math.max(0, y1(lo) - y1(hi)))}" fill="${color(i)}">` +
+          `<title>${escapeText(`${s.name}, ${data.labels[j] || ''}`)}: ${isFinite(v) ? v : 0}${shown}</title></rect>`
+      })
+    })
+  } else if (barSeries.length) {
     const groupW = Math.max(2, slot * (barSeries.length > 1 ? 0.8 : 0.7))
     const barW = Math.max(1, groupW / barSeries.length)
     barSeries.forEach(({s, i}, k) => {
@@ -171,8 +221,20 @@ function renderCartesian(type: 'bar' | 'line' | 'area', data: ChartData, opts: C
   // линии и области
   const lineStep = type === 'bar' ? slot : n > 1 ? box.w / (n - 1) : 0
   const lineOffset = type === 'bar' ? slot / 2 : n > 1 ? 0 : box.w / 2
+  // накопленные области — каждая между своим низом и верхом
+  if (type === 'area' && stack) {
+    const X = (j: number) => box.x + lineOffset + lineStep * j
+    stackIdx.forEach((i, k) => {
+      const edge = (sg: [number, number], up: boolean) => (sg[1] > 0 || sg[0] === 0) === up ? sg[1] : sg[0]
+      const top = segs[k].map((sg, j) => `${r2(X(j))},${r2(y1(edge(sg, true)))}`)
+      const bottom = segs[k].map((sg, j) => `${r2(X(j))},${r2(y1(edge(sg, false)))}`).reverse()
+      body += `<polygon points="${[...top, ...bottom].join(' ')}" fill="${color(i)}" fill-opacity="0.75" stroke="${color(i)}" stroke-width="1">` +
+        `<title>${escapeText(series[i].name)}</title></polygon>`
+    })
+  }
   series.forEach((s, i) => {
     if (type === 'bar' && !sec.has(i)) return
+    if (type === 'area' && stack && !sec.has(i)) return
     const y = sec.has(i) ? y2 : y1
     const pts = s.values.map((v, j) => ({x: box.x + lineOffset + lineStep * j, y: y(isFinite(v) ? v : 0), v, j}))
     const poly = pts.map(p => `${r2(p.x)},${r2(p.y)}`).join(' ')
@@ -187,8 +249,56 @@ function renderCartesian(type: 'bar' | 'line' | 'area', data: ChartData, opts: C
       body += pts.map(p => `<circle cx="${r2(p.x)}" cy="${r2(p.y)}" r="3" fill="${c}"><title>${escapeText(name + (data.labels[p.j] || ''))}: ${p.v}</title></circle>`).join('')
     }
   })
-  return (multi ? legend(series, sec) : '') + yAxis(box, sc, 'left') + (sec.size ? yAxis(box, sc2, 'right') : '') +
+  return (multi ? legend(series, sec) : '') + yAxis(box, sc, 'left', percent ? pctFmt : fmt) + (sec.size ? yAxis(box, sc2, 'right') : '') +
     body + xLabels(box, data.labels, type === 'bar' ? slot : lineStep || slot, lineOffset)
+}
+
+/** Линейчатая: категории по вертикали (первая — внизу, как в Excel), значения по горизонтали. */
+function renderHBar(data: ChartData, opts: ChartOptions): string {
+  const series = seriesOf(data)
+  const multi = series.length > 1
+  const n = data.values.length || 1
+  const stack = multi ? opts.stack : undefined
+  const percent = stack === 'percent'
+  const segs = stack ? stackSegments(series, n, percent) : []
+  const sc = stack
+    ? percent ? niceScale(segMin(segs) < -1e-9 ? -1 : 0, 1) : niceScale(segMin(segs), segMax(segs))
+    : niceScale(minOf(series), maxOf(series))
+  const longest = Math.max(1, ...data.labels.map(l => Math.min(14, l.length)))
+  const top = PAD.top + (multi ? 8 : 0)
+  const left = Math.min(90, 10 + longest * 5.2)
+  const box: Box = {x: left, y: top, w: W - left - PAD.right - 4, h: H - top - PAD.bottom}
+  const X = (v: number) => box.x + ((v - sc.lo) / (sc.hi - sc.lo)) * box.w
+  const slot = box.h / n
+  const label = percent ? pctFmt : fmt
+  let out = ''
+  for (let v = sc.lo, k = 0; v <= sc.hi + sc.step / 2 && k < 20; v += sc.step, k++) {
+    const xx = r2(X(v))
+    out += `<line x1="${xx}" y1="${box.y}" x2="${xx}" y2="${box.y + box.h}" stroke="${Math.abs(v) < sc.step / 1e6 ? '#adb5bd' : '#f1f3f5'}" stroke-width="1"/>`
+    out += `<text x="${xx}" y="${box.y + box.h + 14}" text-anchor="middle" font-size="9" fill="#868e96">${escapeText(label(v))}</text>`
+  }
+  out += `<line x1="${box.x}" y1="${box.y + box.h}" x2="${box.x + box.w}" y2="${box.y + box.h}" stroke="#ced4da" stroke-width="1"/>`
+  const rowY = (j: number) => box.y + box.h - slot * (j + 1)
+  const skip = Math.ceil(n / 12)
+  data.labels.forEach((l, j) => {
+    if (j % skip) return
+    const text = escapeText(l.length > 14 ? l.slice(0, 13) + '…' : l)
+    out += `<text x="${r2(box.x - 4)}" y="${r2(rowY(j) + slot / 2 + 3)}" text-anchor="end" font-size="9" fill="#868e96">${text}</text>`
+  })
+  const groupH = Math.max(2, slot * (multi && !stack ? 0.8 : 0.6))
+  const barH = stack ? groupH : Math.max(1, groupH / series.length)
+  series.forEach((s, k) => {
+    s.values.forEach((v, j) => {
+      const val = isFinite(v) ? v : 0
+      const [lo, hi] = stack ? segs[k][j] : [Math.min(0, val), Math.max(0, val)]
+      const y = rowY(j) + (slot - groupH) / 2 + (stack ? 0 : barH * (series.length - 1 - k))
+      const fill = multi ? color(k) : val < 0 ? '#ff6b6b' : color(j)
+      const name = multi ? `${s.name}, ` : ''
+      out += `<rect x="${r2(X(lo))}" y="${r2(y)}" width="${r2(Math.max(0, X(hi) - X(lo)))}" height="${r2(Math.max(1, barH - (multi && !stack ? 1 : 0)))}" ` +
+        `fill="${fill}" rx="${stack ? 0 : 2}"><title>${escapeText(name + (data.labels[j] || ''))}: ${val}${percent ? ` (${pctFmt(hi - lo)})` : ''}</title></rect>`
+    })
+  })
+  return (multi ? legend(series, new Set()) : '') + out
 }
 
 /** Точечная: X — числа из подписей (или номера), по серии точек на столбец. */
@@ -254,6 +364,7 @@ export function renderChartSvg(type: ChartType, data: ChartData, opts: ChartOpti
   let body: string
   if (type === 'pie' || type === 'doughnut') body = renderPie(data, type === 'doughnut', opts.empty ?? 'нет данных')
   else if (type === 'scatter') body = renderScatter(data)
+  else if (type === 'hbar') body = renderHBar(data, opts)
   else body = renderCartesian(type === 'line' || type === 'area' ? type : 'bar', data, opts)
   return `<svg viewBox="0 0 ${W} ${H}" width="100%"
     preserveAspectRatio="xMidYMid meet"

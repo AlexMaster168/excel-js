@@ -197,14 +197,14 @@ function headerRowHtml(ctx) {
   return out + '</div>'
 }
 
-export const CHART_KEYS = {bar: 'chart.bar', line: 'chart.line', area: 'chart.area', scatter: 'chart.scatter', pie: 'chart.pie', doughnut: 'chart.doughnut'}
+export const CHART_KEYS = {bar: 'chart.bar', hbar: 'chart.hbar', line: 'chart.line', area: 'chart.area', scatter: 'chart.scatter', pie: 'chart.pie', doughnut: 'chart.doughnut'}
 
 function overlayHtml(ctx) {
   const {sheet, geo, display, sheetIndex} = ctx
   const read = (r, c) => display.cell(sheetIndex, r, c)
   const charts = (sheet.charts || []).map((chart, i) => {
     const data = chartDataFromRange(sheet, chart.range, read)
-    const svg = renderChartSvg(chart.type, data, {secondary: chart.secondary, empty: t('chart.empty')})
+    const svg = renderChartSvg(chart.type, data, {secondary: chart.secondary, stack: chart.stack, empty: t('chart.empty')})
     const left = typeof chart.x === 'number' ? chart.x : 60 + (i % 2) * 350
     const top = typeof chart.y === 'number' ? chart.y : 60 + Math.floor(i / 2) * 250
     const label = chart.title || t(CHART_KEYS[chart.type] || 'chart.bar')

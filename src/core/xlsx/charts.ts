@@ -3,7 +3,7 @@
 
 import {colToLetters, lettersToCol} from '@core/formula/cellRef'
 import {quoteSheetName} from '@core/formula/refShift'
-import type {CellRange, ChartType} from '@/redux/types'
+import type {CellRange, ChartStack, ChartType} from '@/redux/types'
 
 const EMU = 9525 // EMU в одном пикселе
 export const CHART_W = 340
@@ -35,6 +35,8 @@ export interface ChartExport {
   xs?: number[]
   /** Индексы серий на вспомогательной оси. */
   secondary?: number[]
+  /** Накопление (гистограмма, линейчатая, с областями). */
+  stack?: ChartStack
 }
 
 function strCache(items: string[]): string {
@@ -48,9 +50,9 @@ function numCache(items: number[]): string {
     items.map((v, i) => `<c:pt idx="${i}"><c:v>${v}</c:v></c:pt>`).join('') + '</c:numCache>'
 }
 
-const CAT_AX = (id: number, cross: number, del: boolean) =>
+const CAT_AX = (id: number, cross: number, del: boolean, pos: 'b' | 'l' = 'b') =>
   `<c:catAx><c:axId val="${id}"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="${del ? 1 : 0}"/>` +
-  '<c:axPos val="b"/><c:numFmt formatCode="General" sourceLinked="1"/><c:tickLblPos val="low"/>' +
+  `<c:axPos val="${pos}"/><c:numFmt formatCode="General" sourceLinked="1"/><c:tickLblPos val="low"/>` +
   `<c:crossAx val="${cross}"/><c:crosses val="autoZero"/><c:auto val="1"/><c:lblAlgn val="ctr"/><c:lblOffset val="100"/><c:noMultiLvlLbl val="0"/></c:catAx>`
 
 const VAL_AX = (id: number, cross: number, pos: 'l' | 'r' | 'b', opts: {grid?: boolean; crosses?: string; between?: boolean} = {}) =>
@@ -70,7 +72,10 @@ export function chartXml(ch: ChartExport): string {
   const isPie = ch.type === 'pie' || ch.type === 'doughnut'
   // у круговой диаграммы — только первая серия, как и у нас на листе
   const list = isPie ? ch.series.slice(0, 1) : ch.series
-  const sec = new Set(isPie || ch.type === 'scatter' || list.length < 2 ? [] : (ch.secondary || []).filter(i => i < list.length))
+  const sec = new Set(isPie || ch.type === 'scatter' || ch.type === 'hbar' || list.length < 2 ? [] : (ch.secondary || []).filter(i => i < list.length))
+  // накопление — у гистограммы, линейчатой и областей с несколькими сериями
+  const stack = ['bar', 'hbar', 'area'].includes(ch.type) && list.length > 1 ? ch.stack : undefined
+  const grouping = (dflt: string) => (stack === 'percent' ? 'percentStacked' : stack === 'stacked' ? 'stacked' : dflt)
   if (sec.size === list.length) sec.delete(0)
   const serXml = (s: ChartSeriesExport, i: number, kind: ChartType) => {
     const tx = s.name
@@ -83,7 +88,7 @@ export function chartXml(ch: ChartExport): string {
     }
     const marker = kind === 'line' ? '<c:marker><c:symbol val="circle"/><c:size val="5"/></c:marker>' : ''
     // столбцы ниже нуля — без инверсии цвета (иначе Excel красит их белым)
-    const invert = kind === 'bar' ? '<c:invertIfNegative val="0"/>' : ''
+    const invert = kind === 'bar' || kind === 'hbar' ? '<c:invertIfNegative val="0"/>' : ''
     return `<c:ser><c:idx val="${i}"/><c:order val="${i}"/>${tx}${invert}${marker}${cat('cat')}<c:val>${nums}</c:val>${kind === 'line' ? '<c:smooth val="0"/>' : ''}</c:ser>`
   }
   /** Группа диаграммы одного типа с осями ax1/ax2. */
@@ -94,22 +99,29 @@ export function chartXml(ch: ChartExport): string {
       case 'pie': return `<c:pieChart><c:varyColors val="1"/>${ser}<c:firstSliceAng val="0"/></c:pieChart>`
       case 'doughnut': return `<c:doughnutChart><c:varyColors val="1"/>${ser}<c:firstSliceAng val="0"/><c:holeSize val="55"/></c:doughnutChart>`
       case 'line': return `<c:lineChart><c:grouping val="standard"/><c:varyColors val="0"/>${ser}<c:marker val="1"/>${axes}</c:lineChart>`
-      case 'area': return `<c:areaChart><c:grouping val="standard"/><c:varyColors val="0"/>${ser}${axes}</c:areaChart>`
+      case 'area': return `<c:areaChart><c:grouping val="${grouping('standard')}"/><c:varyColors val="0"/>${ser}${axes}</c:areaChart>`
       case 'scatter': return `<c:scatterChart><c:scatterStyle val="lineMarker"/><c:varyColors val="0"/>${ser}${axes}</c:scatterChart>`
-      default: return `<c:barChart><c:barDir val="col"/><c:grouping val="clustered"/><c:varyColors val="0"/>${ser}<c:gapWidth val="150"/>${axes}</c:barChart>`
+      default: return `<c:barChart><c:barDir val="${kind === 'hbar' ? 'bar' : 'col'}"/><c:grouping val="${grouping('clustered')}"/>` +
+        `<c:varyColors val="0"/>${ser}<c:gapWidth val="150"/>${stack ? '<c:overlap val="100"/>' : ''}${axes}</c:barChart>`
     }
   }
   const items = list.map((x, i) => [x, i] as [ChartSeriesExport, number])
   let plot = group(ch.type, items.filter(([, i]) => !sec.has(i)), 50010, 50020)
   if (ch.type === 'scatter') {
     plot += VAL_AX(50010, 50020, 'b', {between: false}) + VAL_AX(50020, 50010, 'l', {grid: true, between: false})
+  } else if (ch.type === 'hbar') {
+    // линейчатая: категории слева, значения снизу
+    plot += CAT_AX(50010, 50020, false, 'l') + VAL_AX(50020, 50010, 'b', {grid: true})
   } else if (!isPie) {
     plot += CAT_AX(50010, 50020, false) + VAL_AX(50020, 50010, 'l', {grid: true})
   }
   if (sec.size) {
     // вспомогательная ось: у гистограммы серии справа — линией (комбинированная диаграмма)
     const kind: ChartType = ch.type === 'bar' ? 'line' : ch.type
-    plot += group(kind, items.filter(([, i]) => sec.has(i)), 50030, 50040) +
+    // вспомогательная группа областей — без накопления
+    const saved = stack
+    plot += (kind === 'area' && saved ? group(kind, items.filter(([, i]) => sec.has(i)), 50030, 50040).replace(/<c:grouping val="\w+"\/>/, '<c:grouping val="standard"/>')
+      : group(kind, items.filter(([, i]) => sec.has(i)), 50030, 50040)) +
       CAT_AX(50030, 50040, true) + VAL_AX(50040, 50030, 'r', {crosses: 'max'})
   }
   const title = ch.title
@@ -177,6 +189,7 @@ export interface ParsedChart {
   refs: string[]
   /** Порядковые номера серий на вспомогательной оси. */
   secondary?: number[]
+  stack?: ChartStack
 }
 
 const decode = (s: string) => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"')
@@ -187,8 +200,12 @@ export function parseChartXml(text: string): ParsedChart | null {
   const kind = /<c:(barChart|bar3DChart|lineChart|line3DChart|areaChart|area3DChart|pieChart|pie3DChart|doughnutChart|scatterChart|radarChart)\b/.exec(text)
   if (!kind) return null
   const k = kind[1]
+  const first = new RegExp(`<c:${k}>([\\s\\S]*?)</c:${k}>`).exec(text)?.[1] || ''
+  const horizontal = /^bar/.test(k) && /<c:barDir val="bar"\/>/.test(first)
   const type: ChartType = /^pie/.test(k) ? 'pie' : /^doughnut/.test(k) ? 'doughnut' : /^area/.test(k) ? 'area'
-    : /^scatter/.test(k) ? 'scatter' : /^(line|radar)/.test(k) ? 'line' : 'bar'
+    : /^scatter/.test(k) ? 'scatter' : /^(line|radar)/.test(k) ? 'line' : horizontal ? 'hbar' : 'bar'
+  const grp = /^(bar|area)/.test(k) ? /<c:grouping val="(\w+)"\/>/.exec(first)?.[1] : undefined
+  const stack: ChartStack | undefined = grp === 'stacked' ? 'stacked' : grp === 'percentStacked' ? 'percent' : undefined
   let title = ''
   const t = /<c:title>([\s\S]*?)<\/c:title>/.exec(text)
   if (t) {
@@ -214,7 +231,7 @@ export function parseChartXml(text: string): ParsedChart | null {
       if (order) secondary.push(+order[1])
     }
   }
-  return secondary.length ? {type, title, refs, secondary} : {type, title, refs}
+  return {type, title, refs, ...(secondary.length ? {secondary} : {}), ...(stack ? {stack} : {})}
 }
 
 /** Разбор "Лист!$A$1:$B$5" -> имя листа и диапазон. */

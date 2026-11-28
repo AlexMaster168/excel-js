@@ -520,6 +520,7 @@ function writeSheet(
       labels: data.labels,
       ...(data.xs ? {xs: data.xs} : {}),
       ...(chart.secondary?.length ? {secondary: chart.secondary} : {}),
+      ...(chart.stack ? {stack: chart.stack} : {}),
       series: lay.series.map((s, k) => ({
         val: s.val,
         name: s.name,
@@ -575,6 +576,7 @@ async function buildWorkbookMeta(state: AppState) {
       for (let c = g.c1; c <= g.c2; c++) {
         const name = display.cell(src, g.r1, c).text.trim() || `#${c - g.c1 + 1}`
         const seen = new Map<string, string | number>()
+        const textOf = new Map<string | number, string>()
         let numeric = true
         let min = Infinity
         let max = -Infinity
@@ -585,16 +587,19 @@ async function buildWorkbookMeta(state: AppState) {
             min = Math.min(min, d.value)
             max = Math.max(max, d.value)
             if (!seen.has('n' + d.value)) seen.set('n' + d.value, d.value)
+            if (!textOf.has(d.value)) textOf.set(d.value, d.text)
           } else {
             numeric = false
             const s = String(d.value)
             if (!seen.has('s' + s)) seen.set('s' + s, s)
+            if (!textOf.has(s)) textOf.set(s, d.text)
           }
         }
         // порядок элементов как в нашей сводной: числа по значению, текст по алфавиту
         const items = [...seen.values()].sort((x, y) => (typeof x === 'number' && typeof y === 'number' ? x - y
           : typeof x === 'number' ? -1 : typeof y === 'number' ? 1 : String(x).localeCompare(String(y))))
-        fields.push({name, items, numeric, ...(numeric && isFinite(min) ? {min, max} : {})})
+        const texts = items.map(v => textOf.get(v) ?? String(v))
+        fields.push({name, items, texts, numeric, ...(numeric && isFinite(min) ? {min, max} : {})})
       }
       // имена полей кэша должны быть уникальны
       const used = new Set<string>()
@@ -604,14 +609,8 @@ async function buildWorkbookMeta(state: AppState) {
         used.add(n.toLowerCase())
         f.name = n
       }
-      const lead = Math.max(1, p.rows.length)
-      const a = p.area
-      const captions = p.values.map((v, vi) => {
-        const at = !p.cols.length ? [a.r1 + (p.values.length > 1 ? 1 : 0), a.c1 + lead + vi]
-          : p.values.length > 1 ? [a.r1 + 1, a.c1 + lead + vi] : [a.r1, a.c1]
-        const text = sheet.dataState[`${at[0]}:${at[1]}`] || `${v.agg} ${fields[v.field]?.name || ''}`
-        return text.replace(/^'/, '')
-      })
+      // подписи значений — из последнего построения (как в ячейках вывода)
+      const captions = p.values.map((v, vi) => p.names?.captions[vi] || `${v.agg} ${fields[v.field]?.name || ''}`)
       metas[i].pivots.push({pivot: p, fields, sourceSheet: fileNames[src], captions})
     }
   })
@@ -855,7 +854,7 @@ async function postProcess(
         const rid = freeRid(wbRels, 'rIdPc')
         wbRels = addRel(wbRels, rid, 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition', `pivotCache/pivotCacheDefinition${pivotNo}.xml`)
         caches.push(`<pivotCache cacheId="${cacheId}" r:id="${rid}"/>`)
-        zip.file(`xl/pivotTables/pivotTable${pivotNo}.xml`, pivotTableXml(pv.pivot, cacheId, pv.fields, (_agg, _f) => pv.captions[pv.pivot.values.findIndex(v => v.agg === _agg && pv.fields[v.field]?.name === _f)] || `${_agg} ${_f}`))
+        zip.file(`xl/pivotTables/pivotTable${pivotNo}.xml`, pivotTableXml(pv.pivot, cacheId, pv.fields, vi => pv.captions[vi]))
         zip.file(`xl/pivotTables/_rels/pivotTable${pivotNo}.xml.rels`, addRel(null, 'rId1',
             'http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition', `../pivotCache/pivotCacheDefinition${pivotNo}.xml`))
         types = addOverride(types, `/xl/pivotTables/pivotTable${pivotNo}.xml`, 'application/vnd.openxmlformats-officedocument.spreadsheetml.pivotTable+xml')

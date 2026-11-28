@@ -41,13 +41,14 @@ core is strict TypeScript, the UI runs on a small custom framework, and Vite bui
 - **Status bar** shows average, count, min, max and sum of the selection, plus 50–200 %
   zoom.
 - **Undo / redo** for every change.
-- **Charts** with a built-in SVG renderer: column, line, pie, **area, scatter and
-  doughnut**, built from the selection or the current region. Several series work like in
+- **Charts** with a built-in SVG renderer: column, **bar**, line, pie, **area, scatter and
+  doughnut**; column, bar and area charts can be **stacked** or **100% stacked**. Charts
+  are built from the selection or the current region. Several series work like in
   Excel: each column (or row) is a series and the header gives its name; column charts
   group the bars and show a legend. The scale handles negative values (bars below zero)
   with round tick steps, and any series can go on a **secondary axis** (on a column chart
   it becomes a line, i.e. a combo chart). The card menu (⋮ or right-click) changes the
-  type, the secondary-axis series and the title.
+  type, stacking, the secondary-axis series and the title.
 
 ![Chart menu and the Trend/Columns sparklines](docs/charts.png)
 
@@ -92,9 +93,13 @@ core is strict TypeScript, the UI runs on a small custom framework, and Vite bui
 ![PivotTable with subtotals](docs/pivot.png)
 
 - **PivotTables** (Insert → PivotTable): the source is a table object, the filter range
-  or the current region; up to three row fields, a column field, up to three values (sum,
-  count, average, max, min) and a report filter. The layout is tabular like in Excel:
-  subtotals for the outer field, grand totals for rows and columns, value formats taken
+  or the current region; up to three row fields and **up to three column fields**, up to
+  three values (sum, count, average, max, min) with **Show Values As** (% of grand total,
+  column total or row total), a **report filter** above the table ((All), one item or
+  (Multiple Items)) and **date grouping**: a date field offers Years, Quarters and Months
+  in the field lists. The layout is tabular and matches real Excel cell for cell (tests are
+  based on dumps of PivotTables built in Excel): subtotals for the outer row and column
+  fields, grand totals, value formats taken
   from the source field, and auto-fitted columns. The result is written into cells, so
   formulas can refer to it. Right-click the PivotTable for Refresh, Edit fields and Delete;
   Data → Refresh recalculates every PivotTable in the workbook. Inserting or deleting rows
@@ -199,11 +204,12 @@ the selected language.
   is written straight into the package: workbook names, dynamic-array metadata (Excel sees
   a real spill, not a legacy array formula), AutoFilter criteria (value lists and
   conditions), the x14 data bar extension (axis and red negative bars), **sparklines** (x14),
-  **real PivotTables** (a cache with `refreshOnLoad` plus the PivotTable layout, so Excel
-  opens a live PivotTable and gets our layout when it refreshes), **filters** by color (with
-  their own dxf styles), Top 10, above/below average and date groups, and **DrawingML
-  charts** of all six types with several series and a secondary axis (regular editable
-  Excel charts linked to the cells). `LET`/`LAMBDA` are written in file form
+  **real PivotTables** (a cache with `refreshOnLoad` plus the PivotTable layout with the
+  report filter, date groups and percentages, so Excel opens a live PivotTable and gets our
+  layout when it refreshes), **filters** by color (with their own dxf styles), Top 10,
+  above/below average and date groups, and **DrawingML charts** of every type, stacked or
+  not, with several series and a secondary axis (regular editable Excel charts linked to
+  the cells). `LET`/`LAMBDA` are written in file form
   (`_xlfn.LAMBDA(_xlpm.x,…)`) and icon sets as standard `iconSet` rules.
   Exported files were verified by opening them in Microsoft Excel and importing them back
   after Excel re-saved them.
@@ -243,12 +249,12 @@ On the home page, **Demo workbook** creates a sample that shows the features.
 
 ## Tests
 
-The project has 204 Vitest tests. They cover the formula engine (functions, arrays,
+The project has 212 Vitest tests. They cover the formula engine (functions, arrays,
 spilling, lifting scalar functions over arrays, `LET`/`LAMBDA` and helper functions, `A1#`, `@`, names, cross-sheet references, dates, cycles, performance),
 reference rewriting on insert/delete and sheet rename, number formats, conditional
 formatting (icon sets, negative data bars), data validation, AutoFilter (conditions,
 wildcards, And/Or, Top 10, average, dates, color), charts (scale, new types, secondary
-axis), sparklines, PivotTables (totals, filter, refresh), `.xlsx` round trips with every Excel feature and
+axis), sparklines, PivotTables (totals, filter, refresh, layouts checked against Excel dumps), `.xlsx` round trips with every Excel feature and
 charts, a fixture saved by real Excel, CSV, theme colors, sheet operations, AutoFill and
 sorting, undo/redo, charts, and translation completeness.
 
@@ -257,8 +263,12 @@ sorting, undo/redo, charts, and translation completeness.
 - **No threaded comments, on purpose.** They exist for conversations between several
   authors, and this is a single-user offline workbook without accounts. Notes cover cell
   annotations; threaded comments from Excel files open as notes.
-- PivotTables: one column field, tabular layout only (no compact form), no Show Values As
-  (% of total and so on) and no date grouping. A PivotTable with a report filter is saved to
-  the file as values, not as a live PivotTable.
-- Six chart types, no stacked or horizontal bar charts; such charts from files open as the
-  closest type.
+- **PivotTables use the tabular form only, with no compact form, and that is a decision
+  too.** Our output is plain cells that formulas refer to. The compact form puts every row
+  field into one indented column, which makes such references awkward. Compact PivotTables
+  from Excel files open and refresh in the tabular form.
+- Show Values As covers the percentages of totals (grand, column, row). Difference From,
+  Running Total and ranks are not supported; such fields from files open as a plain sum.
+  Dates are grouped by years, quarters and months.
+- Stacking works for column, bar and area charts. A stacked line chart from a file opens as
+  a regular line chart.

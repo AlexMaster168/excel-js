@@ -4,7 +4,8 @@
 import {emptySheet} from '@/redux/initialState'
 import {presetFormat} from '@core/format/numfmt'
 import {SheetDisplay} from '@core/format/display'
-import {buildPivot, pivotOutput} from '@core/pivot'
+import {pivotLayout, pivotOutput} from '@core/pivot'
+import {pivotLabels} from '@/i18n/pivotLabels'
 import {t} from '@/i18n'
 
 export function demoDocument() {
@@ -173,18 +174,17 @@ export function demoDocument() {
   const pivot = {
     id: 'demo-pivot', name: t('demo.pivotName'),
     source: {sheet: sales.name, range: {r1: 1, c1: 0, r2: 7, c2: 6}}, at: {r: 2, c: 0},
-    rows: [1, 0], cols: [], values: [{field: 4, agg: 'sum'}, {field: 3, agg: 'sum'}]
+    // столбцы — месяцы по полю даты (поле группы идёт после семи исходных)
+    rows: [1, 0], cols: [7], groups: [{field: 5, by: 'months'}],
+    values: [{field: 4, agg: 'sum'}, {field: 4, agg: 'sum', show: 'total'}]
   }
   const disp = new SheetDisplay([sales])
-  const grid = buildPivot(pivot, (r, c) => disp.cell(0, r, c), {
-    total: t('pivot.total'), grand: t('pivot.grand'), blank: t('pivot.blank'), values: t('pivot.valuesCaption'),
-    caption: (agg, field) => t('pivot.agg.' + agg, {field})
-  })
+  const {grid, names} = pivotLayout(pivot, (r, c) => disp.cell(0, r, c), pivotLabels())
   const out = pivotOutput(grid, pivot.at, vi => (vi === 0 ? money : undefined))
   pv.dataState = {'0:0': t('demo.pivotTitle'), ...out.cells}
   pv.stylesState = {'0:0': {fontWeight: 'bold', fontSize: '13pt'}, ...out.styles}
-  pv.pivots = [{...pivot, area: out.area}]
-  pv.colState = {0: 150, 1: 140, 2: 210, 3: 210}
+  pv.pivots = [{...pivot, area: out.area, names}]
+  pv.colState = {0: 150, 1: 140, 2: 170, 3: 190, 4: 170, 5: 190, 6: 210, 7: 230}
 
   return {
     title: t('demo.docTitle'),

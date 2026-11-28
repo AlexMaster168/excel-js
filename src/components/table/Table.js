@@ -4,7 +4,8 @@ import {ADD_SIZE, HEADER_HEIGHT, ROW_HEAD_WIDTH, sheetGeometry} from './geometry
 import {CHART_KEYS, cellCss, mergeIndex, renderGrid} from './render'
 import {chartDataFromRange} from '@core/chart/data'
 import {sparklineCells, sparklineFits, sparklineSvg} from '@core/chart/sparkline'
-import {buildPivot, pivotFields, pivotOutput} from '@core/pivot'
+import {pivotFields, pivotItems, pivotLayout, pivotOutput} from '@core/pivot'
+import {pivotLabels} from '@/i18n/pivotLabels'
 import {SheetDisplay} from '@core/format/display'
 import {colToLetters, lettersToCol} from '@core/formula'
 import {translateFormula} from '@core/formula/refShift'
@@ -13,7 +14,7 @@ import {currentRegion, guessHeader} from '@/redux/rangeOps'
 import {showContextMenu, closeContextMenu} from '@/components/context-menu/contextMenu'
 import {promptDialog} from '@/components/dialog/promptDialog'
 import {openFindDialog} from '@/components/dialog/findDialog'
-import {changeDecimals, formatNumber, isGeneral} from '@core/format/numfmt'
+import {changeDecimals, formatNumber, isDateFormat, isGeneral} from '@core/format/numfmt'
 import {escapeHtml} from '@core/utils'
 import {t} from '@/i18n'
 import {assistKeydown, hideAssist, setAssistNames, updateAssist} from '@/components/formula/assist'
@@ -211,10 +212,7 @@ export class Table extends ExcelComponent {
     const src = this.state.sheets.findIndex(s => s.name.toLowerCase() === pivot.source.sheet.toLowerCase())
     if (src < 0) return null
     const read = (r, c) => display.cell(src, r, c)
-    const grid = buildPivot(pivot, read, {
-      total: t('pivot.total'), grand: t('pivot.grand'), blank: t('pivot.blank'), values: t('pivot.valuesCaption'),
-      caption: (agg, field) => t('pivot.agg.' + agg, {field})
-    })
+    const {grid, names} = pivotLayout(pivot, read, pivotLabels())
     const g = pivot.source.range
     const values = pivot.values.filter(v => v.field <= g.c2 - g.c1)
     // формат значений — как у поля источника (у количества — общий)
@@ -223,14 +221,31 @@ export class Table extends ExcelComponent {
       if (!v || v.agg === 'count') return undefined
       return display.formatAt(src, g.r1 + 1, g.c1 + v.field)
     }
-    return pivotOutput(grid, pivot.at, numFmt)
+    return {...pivotOutput(grid, pivot.at, numFmt), names}
   }
 
-  /** Уникальные значения поля источника (для фильтра отчёта). */
-  pivotValues(sheetIdx, range, field) {
-    const set = new Set()
-    for (let r = range.r1 + 1; r <= range.r2; r++) set.add(this.display.cell(sheetIdx, r, range.c1 + field).text)
-    return [...set].sort((a, b) => (a === '' ? 1 : b === '' ? -1 : a.localeCompare(b, undefined, {numeric: true})))
+  /** Уникальные значения поля для фильтра отчёта; key — номер поля или «gПоле:единица» (группа дат). */
+  pivotValues(sheetIdx, range, key) {
+    const read = (r, c) => this.display.cell(sheetIdx, r, c)
+    const base = {source: {sheet: '', range}, rows: [], cols: [], values: []}
+    if (!String(key).startsWith('g')) return pivotItems(base, read, pivotLabels(), Number(key))
+    const [f, by] = String(key).slice(1).split(':')
+    const n = range.c2 - range.c1 + 1
+    return pivotItems({...base, groups: [{field: Number(f), by}]}, read, pivotLabels(), n)
+  }
+
+  /** Поля источника с датами (первое непустое значение — число в формате даты). */
+  pivotDateFields(sheetIdx, range) {
+    const out = []
+    for (let c = range.c1; c <= range.c2; c++) {
+      for (let r = range.r1 + 1; r <= range.r2; r++) {
+        const d = this.display.cell(sheetIdx, r, c)
+        if (d.text === '') continue
+        if (typeof d.value === 'number' && isDateFormat(this.display.formatAt(sheetIdx, r, c))) out.push(c - range.c1)
+        break
+      }
+    }
+    return out
   }
 
   async insertPivot() {
@@ -251,7 +266,7 @@ export class Table extends ExcelComponent {
     const sheetName = this.sheet.name
     const fields = pivotFields(g, (r, c) => this.display.cell(sheetIdx, r, c))
     const res = await pivotDialog({
-      fields,
+      fields, dateFields: this.pivotDateFields(sheetIdx, g),
       source: absRef(sheetName, g),
       valuesOf: f => this.pivotValues(sheetIdx, g, f)
     })
@@ -268,7 +283,8 @@ export class Table extends ExcelComponent {
     const pivot = {
       id: actions.genId('pvt'), name: `${t('pivot.short')}${count}`,
       source: src, at, rows: res.rows, cols: res.cols, values: res.values,
-      ...(res.filters.length ? {filters: res.filters} : {})
+      ...(res.filters.length ? {filters: res.filters} : {}),
+      ...(res.groups.length ? {groups: res.groups} : {})
     }
     if (res.dest === 'new') {
       this.$dispatch(actions.addSheet(t('pivot.sheetName')))
@@ -294,7 +310,7 @@ export class Table extends ExcelComponent {
       const w = Math.min(320, Math.max(64, Math.round(shown.length * (st && st.fontWeight ? 7.6 : 7) + 18)))
       if (!widths[c] || widths[c] < w) widths[c] = w
     }
-    this.$dispatch(actions.upsertPivot(sheetIdx, {...pivot, area: out.area}, out.cells, out.styles, widths))
+    this.$dispatch(actions.upsertPivot(sheetIdx, {...pivot, area: out.area, names: out.names}, out.cells, out.styles, widths))
   }
 
   /** Обновить одну сводную или все сводные книги. */
@@ -320,7 +336,7 @@ export class Table extends ExcelComponent {
     const g = pivot.source.range
     const fields = pivotFields(g, (r, c) => this.display.cell(src, r, c))
     const res = await pivotDialog({
-      fields, edit: true, def: pivot,
+      fields, edit: true, def: pivot, dateFields: this.pivotDateFields(src, g),
       source: absRef(pivot.source.sheet, g),
       valuesOf: f => this.pivotValues(src, g, f)
     })
@@ -329,6 +345,8 @@ export class Table extends ExcelComponent {
     const next = {...pivot, rows: res.rows, cols: res.cols, values: res.values}
     if (res.filters.length) next.filters = res.filters
     else delete next.filters
+    if (res.groups.length) next.groups = res.groups
+    else delete next.groups
     this.placePivot(this.sheetIndex, next)
   }
 
@@ -2243,6 +2261,15 @@ export class Table extends ExcelComponent {
         onClick: () => this.$dispatch(actions.updateChart(id, {type}))
       }))
     ]
+    if (series.length > 1 && ['bar', 'hbar', 'area'].includes(chart.type)) {
+      items.push({divider: true}, {header: t('chart.stack')})
+      for (const mode of ['', 'stacked', 'percent']) {
+        items.push({
+          label: escapeHtml(t('chart.stack.' + (mode || 'none'))), checked: (chart.stack || '') === mode,
+          onClick: () => this.$dispatch(actions.updateChart(id, {stack: mode || undefined}))
+        })
+      }
+    }
     if (series.length > 1 && ['bar', 'line', 'area'].includes(chart.type)) {
       items.push({divider: true}, {header: t('chart.secondaryAxis')})
       series.forEach((s, i) => items.push({
@@ -2640,14 +2667,16 @@ export class Table extends ExcelComponent {
     this.focus()
   }
 
-  insertChart(type) {
+  insertChart(arg) {
+    // «тип:накопление» — например bar:stacked
+    const [type, stack] = String(arg).split(':')
     let g = this.range
     if (g.r1 === g.r2 && g.c1 === g.c2) g = currentRegion(this.sheet, g.r1, g.c1)
     const el = this.$root.$el
     // карточка появляется в видимой части листа
     const x = el.scrollLeft / this.zoom + 80
     const y = el.scrollTop / this.zoom + 60
-    this.$dispatch(actions.addChart({type, title: '', range: g}))
+    this.$dispatch(actions.addChart({type, title: '', range: g, ...(stack ? {stack} : {})}))
     const charts = this.sheet.charts
     const last = charts[charts.length - 1]
     if (last) this.$dispatch(actions.moveChart({id: last.id, x, y}))

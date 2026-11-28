@@ -828,6 +828,7 @@ function sheetFromExcelJS(
       for (let i = 0; i < ch.row; i++) y += rowPx(i)
       const chart: ChartObject = {id: `cht${sheetIndex}x${n++}`, type: ch.type, title: ch.title, range, x: Math.round(x), y: Math.round(y)}
       if (ch.secondary?.length) chart.secondary = ch.secondary
+      if (ch.stack) chart.stack = ch.stack
       sheet.charts.push(chart)
     }
   }

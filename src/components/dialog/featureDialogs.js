@@ -608,17 +608,35 @@ export function sparklineDialog({type, data, location}) {
 // ---------------- сводная таблица ----------------
 
 export const PIVOT_AGGS = ['sum', 'count', 'average', 'max', 'min']
+export const PIVOT_SHOWS = ['', 'total', 'col', 'row']
+const DATE_UNITS = ['years', 'quarters', 'months']
 
 /**
- * Поля сводной: Promise<{source, dest, at, rows, cols, values, filter}|null>.
- * fields — заголовки источника; valuesOf(field) — уникальные значения поля (для фильтра).
+ * Поля сводной: Promise<{source, dest, at, rows, cols, values, filters, groups}|null>.
+ * fields — заголовки источника; dateFields — номера полей с датами (для них в списках
+ * есть группы «Годы/Кварталы/Месяцы (поле)»); valuesOf(key) — уникальные значения
+ * поля для фильтра (key — номер поля или «gПоле:единица»).
  */
-export function pivotDialog({fields, source, def, valuesOf, edit}) {
-  const cur = def || {rows: [0], cols: [], values: [{field: Math.max(0, fields.length - 1), agg: 'sum'}]}
-  const fieldSel = (name, value, allowNone) => `<select class="dialog__input" name="${name}">` +
-    (allowNone ? opt('', t('pivot.none'), value === undefined ? '' : String(value)) : '') +
-    fields.map((f, i) => opt(String(i), f, value === undefined ? '' : String(value))).join('') + '</select>'
+export function pivotDialog({fields, dateFields = [], source, def, valuesOf, edit}) {
+  const n = fields.length
+  const cur = def || {rows: [0], cols: [], values: [{field: Math.max(0, n - 1), agg: 'sum'}]}
+  // поле -> ключ списка: исходное — номер, группа дат — «gПоле:единица»
+  const keyOf = ext => {
+    if (ext === undefined) return ''
+    if (ext < n) return String(ext)
+    const g = (cur.groups || [])[ext - n]
+    return g ? `g${g.field}:${g.by}` : ''
+  }
+  const options = [
+    ...fields.map((f, i) => ({key: String(i), label: f})),
+    ...dateFields.flatMap(i => DATE_UNITS.map(by => ({key: `g${i}:${by}`, label: t('pivot.unit.' + by, {field: fields[i]})})))
+  ]
+  const fieldSel = (name, value, allowNone, list = options) => `<select class="dialog__input" name="${name}">` +
+    (allowNone ? opt('', t('pivot.none'), value) : '') +
+    list.map(o => opt(o.key, o.label, value)).join('') + '</select>'
+  const srcOnly = options.slice(0, n)
   const aggSel = (name, value) => `<select class="dialog__input" name="${name}">${PIVOT_AGGS.map(a => opt(a, t('pivot.agg.' + a, {field: ''}).trim(), value)).join('')}</select>`
+  const showSel = (name, value) => `<select class="dialog__input" name="${name}">${PIVOT_SHOWS.map(a => opt(a, t('pivot.show.' + (a || 'none')), value)).join('')}</select>`
   const filter = (cur.filters || [])[0]
   return new Promise(resolve => {
     const overlay = modal(`
@@ -628,25 +646,39 @@ export function pivotDialog({fields, source, def, valuesOf, edit}) {
         ${edit ? '' : row(t('pivot.dest'), `<select class="dialog__input" name="dest">${opt('new', t('pivot.newSheet'), 'new')}${opt('here', t('pivot.thisSheet'), 'new')}</select>`)}
         ${edit ? '' : row(t('pivot.at'), `<input class="dialog__input" name="at" placeholder="H2" disabled>`)}
         <div class="dialog__sep">${escapeHtml(t('pivot.rows'))}</div>
-        <div class="pv-grid">${[0, 1, 2].map(i => fieldSel('row' + i, cur.rows[i], true)).join('')}</div>
-        ${row(t('pivot.cols'), fieldSel('col', cur.cols[0], true))}
+        <div class="pv-grid">${[0, 1, 2].map(i => fieldSel('row' + i, keyOf(cur.rows[i]), true)).join('')}</div>
+        <div class="dialog__sep">${escapeHtml(t('pivot.cols'))}</div>
+        <div class="pv-grid">${[0, 1, 2].map(i => fieldSel('col' + i, keyOf(cur.cols[i]), true)).join('')}</div>
         <div class="dialog__sep">${escapeHtml(t('pivot.values'))}</div>
-        ${[0, 1, 2].map(i => `<div class="pv-grid pv-grid--2">${fieldSel('vf' + i, cur.values[i]?.field, i > 0)}${aggSel('va' + i, cur.values[i]?.agg || 'sum')}</div>`).join('')}
+        ${[0, 1, 2].map(i => `<div class="pv-grid">${fieldSel('vf' + i, cur.values[i] ? String(cur.values[i].field) : '', i > 0, srcOnly)}${aggSel('va' + i, cur.values[i]?.agg || 'sum')}${showSel('vs' + i, cur.values[i]?.show || '')}</div>`).join('')}
         <div class="dialog__sep">${escapeHtml(t('pivot.filter'))}</div>
-        <div class="pv-grid pv-grid--2">${fieldSel('ff', filter?.field, true)}<select class="dialog__input pv-multi" name="fv" multiple size="4"></select></div>
-        <div class="dialog__hint">${escapeHtml(t('pivot.hint'))}</div>
+        <div class="pv-grid pv-grid--2">${fieldSel('ff', keyOf(filter?.field), true)}<select class="dialog__input pv-multi" name="fv" multiple size="4"></select></div>
+        <div class="dialog__hint">${escapeHtml(t('pivot.filterAll'))} ${escapeHtml(t('pivot.hint'))}</div>
       </div>
       ${buttons()}`,
     o => {
-      const get = n => o.querySelector(`[name=${n}]`)?.value ?? ''
-      const rows = [0, 1, 2].map(i => get('row' + i)).filter(v => v !== '').map(Number).filter((v, i, a) => a.indexOf(v) === i)
-      const cols = get('col') === '' ? [] : [Number(get('col'))]
-      const values = [0, 1, 2].map(i => ({f: get('vf' + i), agg: get('va' + i)})).filter(v => v.f !== '').map(v => ({field: Number(v.f), agg: v.agg}))
+      const get = k => o.querySelector(`[name=${k}]`)?.value ?? ''
+      // группы дат — в порядке первого использования; ключи -> номера полей
+      const groups = []
+      const extOf = key => {
+        if (!key.startsWith('g')) return Number(key)
+        const [f, by] = key.slice(1).split(':')
+        let k = groups.findIndex(g => g.field === Number(f) && g.by === by)
+        if (k < 0) k = groups.push({field: Number(f), by}) - 1
+        return n + k
+      }
+      const pick = list => list.filter(v => v !== '').filter((v, i, a) => a.indexOf(v) === i)
+      const rowKeys = pick([0, 1, 2].map(i => get('row' + i)))
+      const colKeys = pick([0, 1, 2].map(i => get('col' + i))).filter(k => !rowKeys.includes(k))
+      const rows = rowKeys.map(extOf)
+      const cols = colKeys.map(extOf)
+      const values = [0, 1, 2].map(i => ({f: get('vf' + i), agg: get('va' + i), show: get('vs' + i)})).filter(v => v.f !== '')
+        .map(v => ({field: Number(v.f), agg: v.agg, ...(v.show ? {show: v.show} : {})}))
       if (!values.length) return resolve(null)
       const ff = get('ff')
       const picked = [...o.querySelectorAll('[name=fv] option')].filter(x => x.selected).map(x => x.value)
-      const filters = ff !== '' && picked.length ? [{field: Number(ff), values: picked}] : []
-      resolve({source: get('source'), dest: get('dest') || 'here', at: get('at'), rows, cols, values, filters})
+      const filters = ff !== '' ? [{field: extOf(ff), values: picked}] : []
+      resolve({source: get('source'), dest: get('dest') || 'here', at: get('at'), rows, cols, values, filters, groups})
     }, () => resolve(null), 'select', 'dialog--wide')
     const dest = overlay.querySelector('[name=dest]')
     const at = overlay.querySelector('[name=at]')
@@ -655,7 +687,7 @@ export function pivotDialog({fields, source, def, valuesOf, edit}) {
     const fv = overlay.querySelector('[name=fv]')
     const fill = keep => {
       const f = ffSel.value
-      const list = f === '' ? [] : valuesOf(Number(f))
+      const list = f === '' ? [] : valuesOf(f)
       fv.innerHTML = list.map(v => `<option value="${escapeHtml(v)}"${keep && keep.includes(v) ? ' selected' : ''}>${escapeHtml(v || t('pivot.blank'))}</option>`).join('')
       fv.disabled = f === ''
     }

@@ -433,7 +433,14 @@ export class Toolbar extends ExcelComponent {
         return
       case 'chartMore':
         this.menuAt(el, [
+          {label: escapeHtml(t('chart.barStacked')), icon: 'stacked_bar_chart', onClick: () => this.emit('chart', 'bar:stacked')},
+          {label: escapeHtml(t('chart.barPercent')), icon: 'stacked_bar_chart', onClick: () => this.emit('chart', 'bar:percent')},
+          {label: escapeHtml(t('chart.hbar')), icon: 'align_horizontal_left', onClick: () => this.emit('chart', 'hbar')},
+          {label: escapeHtml(t('chart.hbarStacked')), icon: 'align_horizontal_left', onClick: () => this.emit('chart', 'hbar:stacked')},
+          {divider: true},
           {label: escapeHtml(t('chart.area')), icon: 'area_chart', onClick: () => this.emit('chart', 'area')},
+          {label: escapeHtml(t('chart.areaStacked')), icon: 'area_chart', onClick: () => this.emit('chart', 'area:stacked')},
+          {divider: true},
           {label: escapeHtml(t('chart.scatter')), icon: 'scatter_plot', onClick: () => this.emit('chart', 'scatter')},
           {label: escapeHtml(t('chart.doughnut')), icon: 'donut_large', onClick: () => this.emit('chart', 'doughnut')}
         ])
