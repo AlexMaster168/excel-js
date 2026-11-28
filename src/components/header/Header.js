@@ -56,7 +56,7 @@ export class Header extends ExcelComponent {
     if (!file) return
     const res = await readSpreadsheet(file)
     if (!res) return
-    this.$dispatch(importSheets({title: res.title, sheets: res.sheets}))
+    this.$dispatch(importSheets({title: res.title, sheets: res.sheets, names: res.names}))
     this.$root.$el.querySelector('.hd-title').value = res.title
   }
 

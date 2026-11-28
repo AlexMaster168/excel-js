@@ -83,7 +83,7 @@ export class DashboardPage extends Page {
         const res = await readSpreadsheet(file)
         if (!res) return
         const id = Date.now().toString()
-        const doc = normalizeInitialState({title: res.title, sheets: res.sheets, openedDate: new Date().toJSON()})
+        const doc = normalizeInitialState({title: res.title, sheets: res.sheets, names: res.names, openedDate: new Date().toJSON()})
         await saveDoc(id, doc)
         await flushDocs()
         ActiveRoute.navigate(`excel/${id}`)

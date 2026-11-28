@@ -7,7 +7,7 @@ export type Scalar = number | string | boolean | null
 export type FormulaValue = number | string | boolean
 
 export type ErrCode =
-  | 'ERROR' | 'DIV/0' | 'CIRC' | 'REF' | 'NAME' | 'VALUE' | 'NA' | 'NUM' | 'NULL'
+  | 'ERROR' | 'DIV/0' | 'CIRC' | 'REF' | 'NAME' | 'VALUE' | 'NA' | 'NUM' | 'NULL' | 'SPILL' | 'CALC'
 
 const ERR_TEXT: Record<ErrCode, string> = {
   'ERROR': '#ERROR!',
@@ -18,7 +18,9 @@ const ERR_TEXT: Record<ErrCode, string> = {
   'VALUE': '#VALUE!',
   'NA': '#N/A',
   'NUM': '#NUM!',
-  'NULL': '#NULL!'
+  'NULL': '#NULL!',
+  'SPILL': '#SPILL!',
+  'CALC': '#CALC!'
 }
 
 /** Ошибка формулы. Бросается при вычислении и хранится как значение в диапазонах. */

@@ -80,7 +80,8 @@ function normalize(state: any, d: DocDefaults): AppState {
     currentText: '',
     currentStyles: defaultStyles,
     activeSheet,
-    sheets
+    sheets,
+    ...(Array.isArray(state.names) && state.names.length ? {names: state.names} : {})
   }
 }
 

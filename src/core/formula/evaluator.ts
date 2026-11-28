@@ -31,6 +31,60 @@ export interface WorkbookSource {
   raw(sheet: number, row: number, col: number): string | undefined
   /** Заполненная область листа (для обрезки A:A). */
   size(sheet: number): {rows: number; cols: number}
+  /** Формула именованного диапазона/константы (без '='), если имя определено. */
+  name?(name: string): string | undefined
+  /** Все ячейки-формулы листа (для поиска разливающихся формул). */
+  formulas?(sheet: number): Array<[number, number, string]>
+}
+
+/** Предел разлива: больше ячеек — #SPILL! (защита от =A:A на миллион строк). */
+const MAX_SPILL_CELLS = 200000
+
+interface SpillSlot {
+  key: string
+  i: number
+  j: number
+}
+
+/** Диапазон листа (0-based, включительно). */
+export interface SpillRange {
+  r1: number
+  c1: number
+  r2: number
+  c2: number
+}
+
+/** Может ли выражение вернуть массив (кандидат на разлив). */
+export function mayReturnArray(node: Node, names?: (n: string) => string | undefined, depth = 0): boolean {
+  if (depth > 20) return false
+  switch (node.k) {
+    case 'range':
+    case 'array':
+    case 'spill':
+      return true
+    case 'un':
+    case 'pct':
+      return mayReturnArray(node.a, names, depth + 1)
+    case 'bin':
+      return mayReturnArray(node.a, names, depth + 1) || mayReturnArray(node.b, names, depth + 1)
+    case 'name': {
+      const body = names?.(node.name)
+      if (body === undefined) return false
+      try {
+        return mayReturnArray(parseFormula(body), names, depth + 1)
+      } catch {
+        return false
+      }
+    }
+    case 'call': {
+      const fn = FUNCTIONS[node.name]
+      if (!fn?.array) return false
+      if (fn.array === 'always') return true
+      return node.args.some(a => mayReturnArray(a, names, depth + 1))
+    }
+    default:
+      return false
+  }
 }
 
 /** Контекст вызова функции: ленивые аргументы и доступ к вычислителю. */
@@ -48,6 +102,13 @@ export class Evaluator {
   private memo = new Map<string, CellValue>()
   private visiting = new Set<string>()
   private sizes = new Map<number, {rows: number; cols: number}>()
+  /** Разлитые ячейки: лист -> "r:c" -> якорь и смещение. */
+  private spills = new Map<number, Map<string, SpillSlot>>()
+  /** Значения разлива по ключу якоря. */
+  private anchors = new Map<string, CellValue[][]>()
+  /** Очередь непросчитанных кандидатов на разлив по листам. */
+  private queue = new Map<number, {list: Array<[number, number]>; pos: number}>()
+  private names = new Set<string>()
 
   constructor(readonly src: WorkbookSource) {}
 
@@ -59,7 +120,13 @@ export class Evaluator {
       return hit as CellValue
     }
     const raw = this.src.raw(sheet, row, col)
-    if (raw == null || raw === '' || !raw.startsWith('=')) {
+    if (raw == null || raw === '') {
+      // пустая ячейка может быть частью разлитого массива
+      const v = this.spilledValue(sheet, row, col)
+      this.memo.set(key, v)
+      return v
+    }
+    if (!raw.startsWith('=')) {
       const v = rawToValue(raw)
       this.memo.set(key, v)
       return v
@@ -76,7 +143,11 @@ export class Evaluator {
     let result: CellValue
     try {
       const v = this.evalNode(parseFormula(body), sheet, row, col)
-      result = v instanceof Matrix ? v.get(0, 0) : v
+      if (v instanceof Matrix && (v.rows > 1 || v.cols > 1)) {
+        result = this.placeSpill(sheet, row, col, v)
+      } else {
+        result = v instanceof Matrix ? (v.rows && v.cols ? v.get(0, 0) : new FormulaError('CALC')) : v
+      }
       // формула, ссылающаяся на пустую ячейку, показывает 0 (как в Excel)
       if (result === null) result = 0
     } catch (e) {
@@ -87,6 +158,105 @@ export class Evaluator {
     // циклическую ссылку не кэшируем внутри цикла — иначе «застрянет» частичный результат
     this.memo.set(key, result)
     return result
+  }
+
+  // ---------------- разлив динамических массивов ----------------
+
+  private spillMap(sheet: number): Map<string, SpillSlot> {
+    let m = this.spills.get(sheet)
+    if (!m) {
+      m = new Map()
+      this.spills.set(sheet, m)
+    }
+    return m
+  }
+
+  /** Раскладывает массив-результат по соседним ячейкам или возвращает #SPILL!. */
+  private placeSpill(sheet: number, row: number, col: number, m: Matrix): CellValue {
+    const key = `${sheet}:${row}:${col}`
+    if (m.rows * m.cols > MAX_SPILL_CELLS) return new FormulaError('SPILL', 'Spill range is too big')
+    const map = this.spillMap(sheet)
+    for (let i = 0; i < m.rows; i++) {
+      for (let j = 0; j < m.cols; j++) {
+        if (!i && !j) continue
+        const raw = this.src.raw(sheet, row + i, col + j)
+        if (raw != null && raw !== '') return new FormulaError('SPILL', 'Spill range is not empty')
+        const occ = map.get(`${row + i}:${col + j}`)
+        if (occ && occ.key !== key) return new FormulaError('SPILL', 'Spill ranges overlap')
+      }
+    }
+    const data = m.toArray().map(line => line.map(v => (v === null ? 0 : v)))
+    for (let i = 0; i < m.rows; i++) {
+      for (let j = 0; j < m.cols; j++) {
+        if (!i && !j) continue
+        map.set(`${row + i}:${col + j}`, {key, i, j})
+        // пустая ячейка могла уже попасть в кэш как blank
+        this.memo.delete(`${sheet}:${row + i}:${col + j}`)
+      }
+    }
+    this.anchors.set(key, data)
+    return data[0][0]
+  }
+
+  /** Формулы листа, которые могут разлиться (по строкам сверху вниз). */
+  private candidates(sheet: number): Array<[number, number]> {
+    const list: Array<[number, number]> = []
+    const names = this.src.name ? (n: string) => this.src.name!(n) : undefined
+    for (const [r, c, raw] of this.src.formulas?.(sheet) || []) {
+      try {
+        if (mayReturnArray(parseFormula(raw.slice(1)), names)) list.push([r, c])
+      } catch {
+        // синтаксическая ошибка — не разливается
+      }
+    }
+    return list.sort((a, b) => a[0] - b[0] || a[1] - b[1])
+  }
+
+  /** Значение пустой ячейки: из разлива формулы выше/левее или blank. */
+  private spilledValue(sheet: number, row: number, col: number): CellValue {
+    const slot = this.slotOf(sheet, row, col)
+    if (!slot) return null
+    return this.anchors.get(slot.key)?.[slot.i]?.[slot.j] ?? null
+  }
+
+  private slotOf(sheet: number, row: number, col: number): SpillSlot | undefined {
+    const id = `${row}:${col}`
+    const map = this.spillMap(sheet)
+    let hit = map.get(id)
+    if (hit) return hit
+    let q = this.queue.get(sheet)
+    if (!q) {
+      q = {list: this.candidates(sheet), pos: 0}
+      this.queue.set(sheet, q)
+    }
+    // досчитываем кандидатов выше-левее, пока ячейка не найдётся
+    for (let k = q.pos; k < q.list.length && !hit; k++) {
+      const [r, c] = q.list[k]
+      if (r > row) break
+      const key = `${sheet}:${r}:${c}`
+      if (c <= col && !this.memo.has(key) && !this.visiting.has(key)) this.cell(sheet, r, c)
+      // pos — граница, до которой все кандидаты уже посчитаны
+      if (k === q.pos && this.memo.has(key)) q.pos++
+      hit = map.get(id)
+    }
+    return hit
+  }
+
+  /** Якорь разлива, которому принадлежит ячейка (не сам якорь), или null. */
+  spillAnchorOf(sheet: number, row: number, col: number): {row: number; col: number} | null {
+    const raw = this.src.raw(sheet, row, col)
+    if (raw != null && raw !== '') return null
+    const slot = this.slotOf(sheet, row, col)
+    if (!slot) return null
+    return {row: row - slot.i, col: col - slot.j}
+  }
+
+  /** Диапазон разлива формулы в ячейке-якоре (или null, если не разливается). */
+  spillRangeOf(sheet: number, row: number, col: number): SpillRange | null {
+    this.cell(sheet, row, col)
+    const data = this.anchors.get(`${sheet}:${row}:${col}`)
+    if (!data) return null
+    return {r1: row, c1: col, r2: row + data.length - 1, c2: col + (data[0]?.length || 1) - 1}
   }
 
   /** Вычисляет произвольное выражение в контексте ячейки (sheet,row,col). */
@@ -138,8 +308,44 @@ export class Evaluator {
         const s = this.resolveSheet(node.sheet, sheet)
         return this.rangeMatrix(s, node.r1, node.c1, node.r2, node.c2)
       }
-      case 'name':
-        throw new FormulaError('NAME', `Unknown name: ${node.name}`)
+      case 'name': {
+        const body = this.src.name?.(node.name)
+        if (body === undefined) {
+          throw new FormulaError('NAME', `Unknown name: ${node.name}`)
+        }
+        const up = node.name.toUpperCase()
+        if (this.names.has(up)) throw new FormulaError('CIRC', `Circular name ${node.name}`)
+        this.names.add(up)
+        try {
+          return this.evalNode(parseFormula(body), sheet, row, col)
+        } finally {
+          this.names.delete(up)
+        }
+      }
+      case 'spill': {
+        const s = this.resolveSheet(node.sheet, sheet)
+        const v = this.cell(s, node.row, node.col)
+        const rg = this.anchors.has(`${s}:${node.row}:${node.col}`)
+          ? this.spillRangeOf(s, node.row, node.col)
+          : null
+        if (!rg) {
+          if (v instanceof FormulaError) throw v
+          throw new FormulaError('REF', 'No spill range')
+        }
+        return Matrix.ref(this, s, rg.r1, rg.c1, rg.r2, rg.c2)
+      }
+      case 'ii': {
+        const v = this.evalNode(node.a, sheet, row, col)
+        if (!(v instanceof Matrix)) return v
+        if (v.rows === 1 && v.cols === 1) return v.get(0, 0)
+        if (v.ref) {
+          const g = v.ref
+          if (g.c1 === g.c2 && row >= g.r1 && row <= g.r2) return v.get(row - g.r1, 0)
+          if (g.r1 === g.r2 && col >= g.c1 && col <= g.c2) return v.get(0, col - g.c1)
+          throw new FormulaError('VALUE', 'No intersection')
+        }
+        return v.rows && v.cols ? v.get(0, 0) : new FormulaError('CALC')
+      }
       case 'array': {
         const data = node.rows.map(r => r.map(n => scalarOf(this.evalNode(n, sheet, row, col))))
         return Matrix.of(data)
@@ -282,9 +488,30 @@ export interface SheetLike {
   dataState: Record<string, string>
 }
 
+/** Именованный диапазон или константа книги. */
+export interface NameLike {
+  name: string
+  /** Формула без '=' (например "Лист1!$A$1:$A$10" или "0.2"). */
+  ref: string
+}
+
 /** Источник для книги (массив листов из стора). */
-export function workbookSource(sheets: SheetLike[]): WorkbookSource {
+export function workbookSource(sheets: SheetLike[], names: NameLike[] = []): WorkbookSource {
+  const byName = new Map(names.map(n => [n.name.toUpperCase(), n.ref]))
   return {
+    name: n => byName.get(n.toUpperCase()),
+    formulas(s) {
+      const out: Array<[number, number, string]> = []
+      const data = sheets[s]?.dataState || {}
+      for (const id of Object.keys(data)) {
+        const raw = data[id]
+        if (raw && raw.charCodeAt(0) === 61) {
+          const i = id.indexOf(':')
+          out.push([+id.slice(0, i), +id.slice(i + 1), raw])
+        }
+      }
+      return out
+    },
     sheetIndex(name) {
       const low = name.toLowerCase()
       return sheets.findIndex(s => s.name.toLowerCase() === low)
@@ -306,8 +533,8 @@ export function workbookSource(sheets: SheetLike[]): WorkbookSource {
 }
 
 /** Вычислитель для всей книги. */
-export function createEvaluator(sheets: SheetLike[]): Evaluator {
-  return new Evaluator(workbookSource(sheets))
+export function createEvaluator(sheets: SheetLike[], names?: NameLike[]): Evaluator {
+  return new Evaluator(workbookSource(sheets, names))
 }
 
 const ctxEvaluators = new WeakMap<FormulaContext, Evaluator>()

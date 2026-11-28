@@ -84,6 +84,7 @@ function cellHtml(ctx, r, c, stickyLeft) {
   const id = `${r}:${c}`
   const m = merges.get(id)
   const w = geo.cols.size(c)
+  if (w === 0 && !(m && m.r1 === r && m.c1 === c)) return ''
   let cls = 'cell' + tableClasses(tables, r, c)
   let style = `width:${w}px;`
   if (stickyLeft !== null) {
@@ -99,24 +100,45 @@ function cellHtml(ctx, r, c, stickyLeft) {
     cls += ' merged-master'
     style = `width:${mw}px;height:${mh}px;margin-right:${w - mw}px;` + (stickyLeft !== null ? `left:${stickyLeft}px;` : '')
   }
-  const st = sheet.stylesState[id] || {}
-  const disp = display.cell(sheetIndex, r, c)
+  let st = sheet.stylesState[id] || {}
+  let disp = display.cell(sheetIndex, r, c)
+  const cf = ctx.cf && ctx.cf.active ? ctx.cf.cell(r, c) : null
+  if (cf && cf.style) {
+    st = {...st, ...cf.style}
+    if (cf.style.color) disp = {...disp, color: undefined}
+  }
   style += cellCss(st, disp)
   if (st.wrap) cls += ' wrap'
   else if (disp.text && !m && (st.textAlign || disp.align) === 'left') {
     // текст «переливается» в пустые ячейки справа, как в Excel
     const next = sheet.dataState[`${r}:${c + 1}`]
-    if ((next === undefined || next === '') && !merges.get(`${r}:${c + 1}`)) cls += ' spill'
+    // соседняя ячейка может быть пустой, но занятой разлитым массивом
+    if ((next === undefined || next === '') && !merges.get(`${r}:${c + 1}`) &&
+      display.cell(sheetIndex, r, c + 1).text === '') cls += ' spill'
   }
+  if (sheet.comments && sheet.comments[id]) cls += ' has-note'
+  const af = ctx.filter
+  let fbtn = ''
+  if (af && r === af.range.r1 && c >= af.range.c1 && c <= af.range.c2) {
+    const on = !!af.columns[c]
+    cls += ' flt-head'
+    fbtn = `<span class="flt-btn${on ? ' on' : ''}" data-filter-col="${c}" title="${escapeHtml(t(on ? 'filter.active' : 'filter.button'))}">` +
+      `<i class="material-icons">${on ? 'filter_alt' : 'arrow_drop_down'}</i></span>`
+  }
+  const bar = cf && cf.bar
+    ? `<div class="cf-bar" style="width:calc(${(cf.bar.pct * 100).toFixed(1)}% - 4px);background:linear-gradient(90deg,${cf.bar.color},${cf.bar.color}33)"></div>`
+    : ''
   const text = escapeHtml(disp.text)
-  return `<div class="${cls}" data-id="${id}" style="${style}"><div class="cv">${text}</div></div>`
+  return `<div class="${cls}" data-id="${id}" style="${style}">${bar}<div class="cv">${text}</div>${fbtn}</div>`
 }
 
 function colHeaderHtml(ctx, c, stickyLeft) {
   const {sheet, geo} = ctx
+  if (geo.cols.size(c) === 0) return ''
   const title = sheet.colTitles[c] || colToLetters(c)
   const sticky = stickyLeft !== null ? ` frozen-col" style="width:${geo.cols.size(c)}px;left:${stickyLeft}px` : `" style="width:${geo.cols.size(c)}px`
-  return `<div class="col-head${sticky}" data-col="${c}" data-col-header>` +
+  const gap = c > 0 && sheet.hiddenCols && sheet.hiddenCols[c - 1] ? ' after-hidden' : ''
+  return `<div class="col-head${gap}${sticky}" data-col="${c}" data-col-header>` +
     `<span class="col-title" data-col="${c}">${escapeHtml(title)}</span>` +
     `<div class="col-resize" data-resize="col" data-col="${c}"></div></div>`
 }
@@ -124,9 +146,14 @@ function colHeaderHtml(ctx, c, stickyLeft) {
 function rowHtml(ctx, r, top) {
   const {sheet, geo, win, freeze} = ctx
   const h = geo.rows.size(r)
+  if (h === 0) return ''
   const title = escapeHtml(sheet.rowTitles[r] || String(r + 1))
+  let headCls = 'row-head'
+  if (r > 0 && sheet.hiddenRows && sheet.hiddenRows[r - 1]) headCls += ' after-hidden'
+  const af = ctx.filter
+  if (af && af.active && r > af.range.r1 && r <= af.range.r2) headCls += ' filtered'
   let out = `<div class="grid-row${top !== null ? ' frozen-row' : ''}" data-row="${r}" style="height:${h}px;width:${ctx.width}px;${top !== null ? `top:${top}px;` : ''}">`
-  out += `<div class="row-head" data-row="${r}" data-row-header><span class="row-title" data-row="${r}">${title}</span>` +
+  out += `<div class="${headCls}" data-row="${r}" data-row-header><span class="row-title" data-row="${r}">${title}</span>` +
     `<div class="row-resize" data-resize="row" data-row="${r}"></div></div>`
   for (let c = 0; c < freeze.cols; c++) {
     out += cellHtml(ctx, r, c, ROW_HEAD_WIDTH + geo.cols.offset(c))

@@ -55,3 +55,29 @@
     background: #eee;
   }
 }
+
+.context-menu__item.has-sub.open {
+  background: $accent-light;
+}
+
+.context-menu__hint .material-icons {
+  font-size: 16px;
+  vertical-align: middle;
+}
+
+.context-menu__header {
+  padding: 6px 14px 2px;
+  color: $muted;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.cf-swatch {
+  display: inline-block;
+  width: 34px;
+  height: 14px;
+  margin-right: 8px;
+  vertical-align: middle;
+  border: 1px solid #ccc;
+  border-radius: 2px;
+}

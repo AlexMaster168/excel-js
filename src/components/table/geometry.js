@@ -60,12 +60,20 @@ export class Axis {
   }
 }
 
+/** Размеры с учётом скрытых линий (скрытая — нулевой ширины/высоты). */
+function withHidden(sizes, hidden) {
+  if (!hidden) return sizes || {}
+  const out = {...(sizes || {})}
+  for (const k of Object.keys(hidden)) out[k] = 0
+  return out
+}
+
 /** Геометрия листа: оси строк и столбцов. */
 export function sheetGeometry(sheet) {
   const colDef = sheet.defaultColWidth || DEFAULT_COL_WIDTH
   const rowDef = sheet.defaultRowHeight || DEFAULT_ROW_HEIGHT
   return {
-    rows: new Axis(sheet.rowsCount, sheet.rowState || {}, rowDef),
-    cols: new Axis(sheet.colsCount, sheet.colState || {}, colDef)
+    rows: new Axis(sheet.rowsCount, withHidden(sheet.rowState, sheet.hiddenRows), rowDef),
+    cols: new Axis(sheet.colsCount, withHidden(sheet.colState, sheet.hiddenCols), colDef)
   }
 }

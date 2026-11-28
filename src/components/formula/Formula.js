@@ -68,7 +68,10 @@ export class Formula extends ExcelComponent {
       this.editing = false
       this.$root.$el.classList.remove('editing')
       if (document.activeElement !== this.namebox) this.namebox.value = info.ref
-      if (document.activeElement !== this.input) this.setText(info.raw)
+      if (document.activeElement !== this.input) {
+        this.setText(info.raw)
+        this.input.classList.toggle('ghost', !!info.ghost)
+      }
     })
     this.$on('editor:input', text => {
       this.editing = true
@@ -176,6 +179,11 @@ export class Formula extends ExcelComponent {
 
   onFocusin(e) {
     if (e.target === this.input) {
+      // формула ячейки разлива — только подсказка: правка начинается с пустой строки
+      if (this.input.classList.contains('ghost')) {
+        this.input.classList.remove('ghost')
+        this.setText('')
+      }
       this.$emit('formula:focus', this.input)
       this.editing = true
       this.$root.$el.classList.add('editing')

@@ -243,3 +243,136 @@
 @keyframes spin {
   to { transform: rotate(360deg); }
 }
+
+.dialog--wide {
+  width: 480px;
+}
+
+.dialog__text {
+  margin-bottom: 4px;
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
+.dialog__grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dialog__row {
+  display: grid;
+  grid-template-columns: 150px 1fr;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+
+  &[hidden] {
+    display: none;
+  }
+}
+
+.dialog__label {
+  color: #444;
+}
+
+.dialog__check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.dialog__sep {
+  margin-top: 6px;
+  padding-bottom: 2px;
+  border-bottom: 1px solid #eee;
+  color: $muted;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: .03em;
+}
+
+.dialog__textarea {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid #c8c8c8;
+  border-radius: 4px;
+  background: #ffffe1;
+  font: inherit;
+  font-size: 13px;
+  resize: vertical;
+  outline: none;
+
+  &:focus {
+    border-color: $accent;
+  }
+}
+
+.dialog__spacer {
+  flex: 1;
+}
+
+select.dialog__input {
+  padding: 0 6px;
+  background: #fff;
+}
+
+.dialog__buttons .dialog__btn .material-icons {
+  font-size: 16px;
+  vertical-align: -3px;
+}
+
+.nm-wrap {
+  max-height: 300px;
+  overflow: auto;
+}
+
+.nm-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+
+  th {
+    padding: 4px;
+    color: $muted;
+    font-weight: 600;
+    text-align: left;
+  }
+
+  td {
+    padding: 3px 4px 3px 0;
+  }
+
+  td:first-child {
+    width: 38%;
+  }
+
+  .dialog__input {
+    height: 28px;
+  }
+}
+
+.nm-del {
+  border: none;
+  background: none;
+  color: #999;
+  cursor: pointer;
+
+  &:hover {
+    color: $danger;
+  }
+
+  .material-icons {
+    font-size: 18px;
+  }
+}
+
+.nm-empty {
+  padding: 14px;
+  color: $muted;
+  text-align: center;
+  font-size: 12px;
+}

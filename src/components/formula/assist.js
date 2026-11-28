@@ -16,6 +16,12 @@ let tip = null
 let items = []
 let active = 0
 let input = null
+let names = []
+
+/** Имена книги — тоже в автодополнении (как в Excel). */
+export function setAssistNames(list) {
+  names = (list || []).map(n => ({name: n.name, ref: n.ref, isName: true}))
+}
 
 function ensure() {
   if (!popup) {
@@ -39,7 +45,7 @@ function typedName(text, caret) {
   const before = text.slice(0, caret)
   // внутри строки "..." подсказки не нужны
   if ((before.match(/"/g) || []).length % 2) return null
-  const m = /(^|[=(,;+\-*/^&<>:\s])([A-Za-z][A-Za-z0-9.]*)$/.exec(before)
+  const m = /(^|[=(,;+\-*/^&<>:\s])([A-Za-zА-Яа-яЁёІіЇїЄєҐґ_][\wА-Яа-яЁёІіЇїЄєҐґ.]*)$/.exec(before)
   return m ? m[2] : null
 }
 
@@ -97,15 +103,16 @@ export function updateAssist(el) {
   if (name) {
     const up = name.toUpperCase()
     const rank = f => (f.name === up ? -1 : POPULAR.indexOf(f.name) >= 0 ? POPULAR.indexOf(f.name) : 100)
-    items = FUNCTION_LIST.filter(f => f.name.startsWith(up))
-        .sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name))
+    const named = names.filter(n => n.name.toUpperCase().startsWith(up))
+    items = [...named, ...FUNCTION_LIST.filter(f => f.name.startsWith(up))
+        .sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name))]
         .slice(0, 8)
     if (items.length && !(items.length === 1 && items[0].name === up && text[caret] === '(')) {
       active = Math.min(active, items.length - 1)
       popup.innerHTML = items.map((f, i) => `
-        <div class="fn-assist__item${i === active ? ' active' : ''}" data-fn="${f.name}">
-          <span class="fn-assist__name">${f.name}</span>
-          <span class="fn-assist__desc">${escapeHtml(fnDescription(f.name))}</span>
+        <div class="fn-assist__item${i === active ? ' active' : ''}${f.isName ? ' is-name' : ''}" data-fn="${escapeHtml(f.name)}">
+          <span class="fn-assist__name">${f.isName ? '<i class="material-icons">label</i>' : ''}${escapeHtml(f.name)}</span>
+          <span class="fn-assist__desc">${escapeHtml(f.isName ? '=' + f.ref : fnDescription(f.name))}</span>
         </div>`).join('')
       place(popup, el)
       popup.style.display = 'block'
@@ -142,7 +149,8 @@ function accept(name) {
   const caret = input.selectionStart
   const typed = typedName(text, caret) || ''
   const start = caret - typed.length
-  const insert = name + '('
+  const isName = names.some(n => n.name === name)
+  const insert = isName ? name : name + '('
   input.value = text.slice(0, start) + insert + text.slice(caret)
   const pos = start + insert.length
   input.setSelectionRange(pos, pos)

@@ -2,7 +2,7 @@
 // результата формулы (TODAY() -> дата, SUM по ₽-ячейкам -> ₽) + выравнивание Excel.
 
 import {Evaluator, createEvaluator} from '@core/formula/evaluator'
-import type {SheetLike} from '@core/formula/evaluator'
+import type {NameLike, SheetLike} from '@core/formula/evaluator'
 import {parseFormula} from '@core/formula/parser'
 import type {Node} from '@core/formula/parser'
 import {FUNCTIONS} from '@core/formula/functions'
@@ -39,8 +39,8 @@ function kindFormat(kind: 'date' | 'datetime' | 'time'): string {
 export class SheetDisplay {
   readonly ev: Evaluator
 
-  constructor(readonly sheets: DisplaySheet[], ev?: Evaluator) {
-    this.ev = ev ?? createEvaluator(sheets)
+  constructor(readonly sheets: DisplaySheet[], ev?: Evaluator, readonly names?: NameLike[]) {
+    this.ev = ev ?? createEvaluator(sheets, names)
   }
 
   private fmtOf(sheet: number, row: number, col: number): string | undefined {
@@ -107,7 +107,9 @@ export class SheetDisplay {
     const raw = this.sheets[sheet]?.dataState[`${row}:${col}`]
     const fmt = this.fmtOf(sheet, row, col)
     if (raw == null || raw === '') {
-      return {text: '', align: 'left', value: null}
+      // пустая ячейка может быть частью разлитого массива
+      const v = this.ev.cell(sheet, row, col)
+      return v === null ? {text: '', align: 'left', value: null} : this.formatResult(v, fmt)
     }
     if (!raw.startsWith('=')) {
       if (isTextFormat(fmt)) {

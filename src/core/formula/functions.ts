@@ -39,6 +39,11 @@ export interface FormulaFunction {
   passArgs?: number[]
   apply?: (args: Val[], ctx: CallContext) => Val
   lazy?: (nodes: Node[], ctx: CallContext) => Val
+  /**
+   * Может вернуть массив (динамический разлив): always — всегда,
+   * args — если массив пришёл в аргументах.
+   */
+  array?: 'always' | 'args'
 }
 
 // ---------------- хелперы аргументов ----------------
@@ -393,6 +398,26 @@ const reg = (fns: FormulaFunction[]): Record<string, FormulaFunction> => {
   const map: Record<string, FormulaFunction> = {}
   for (const f of fns) map[f.name] = f
   return map
+}
+
+function transpose(rows: CellValue[][]): CellValue[][] {
+  return rows[0] ? rows[0].map((_, c) => rows.map(r => r[c] ?? null)) : []
+}
+
+/** Строка нужной ширины: недостающее — #N/A (как в VSTACK/HSTACK). */
+function padLine(line: CellValue[], width: number): CellValue[] {
+  const out = line.slice(0, width)
+  while (out.length < width) out.push(new FormulaError('NA'))
+  return out
+}
+
+/** TOCOL/TOROW: [ignore] 1 — пустые, 2 — ошибки, 3 — оба; [scan_by_column]. */
+function flatten(a: Val[]): CellValue[] {
+  let rows = matrix(a[0]).toArray()
+  const ignore = a[1] === undefined || a[1] === '' ? 0 : int(a, 1)
+  if (a[2] !== undefined && a[2] !== '' && bool(a, 2, false)) rows = transpose(rows)
+  return rows.flat().filter(v =>
+    !((ignore & 1) && (v === null || v === '')) && !((ignore & 2) && v instanceof FormulaError))
 }
 
 const ignoreErr = <T>(f: () => T, fallback: T): T => {
@@ -1078,17 +1103,25 @@ export const FUNCTIONS: Record<string, FormulaFunction> = reg([
     const m = matrix(a[0]).toArray()
     return Matrix.of(m[0] ? m[0].map((_, c) => m.map(r => r[c])) : [])
   }},
-  {name: 'UNIQUE', category: 'lookup', syntax: 'UNIQUE(array)', apply: a => {
+  {name: 'UNIQUE', category: 'lookup', syntax: 'UNIQUE(array, [by_col], [exactly_once])', apply: a => {
+    const byCol = bool(a, 1, false)
+    const once = bool(a, 2, false)
+    let rows = matrix(a[0]).toArray()
+    if (byCol) rows = transpose(rows)
+    const counts = new Map<string, number>()
+    const keyOf = (line: CellValue[]) => line.map(v =>
+      v instanceof FormulaError ? v.text : `${typeof v}:${String(v).toLowerCase()}`).join('\u0001')
+    for (const line of rows) counts.set(keyOf(line), (counts.get(keyOf(line)) || 0) + 1)
     const seen = new Set<string>()
     const out: CellValue[][] = []
-    for (const v of matrix(a[0]).values()) {
-      const key = v instanceof FormulaError ? v.text : `${typeof v}:${String(v).toLowerCase()}`
-      if (!seen.has(key)) {
-        seen.add(key)
-        out.push([v])
-      }
+    for (const line of rows) {
+      const k = keyOf(line)
+      if (seen.has(k) || (once && counts.get(k)! > 1)) continue
+      seen.add(k)
+      out.push(line)
     }
-    return Matrix.of(out)
+    if (!out.length) throw new FormulaError('CALC', 'Empty result')
+    return Matrix.of(byCol ? transpose(out) : out)
   }},
   {name: 'SORT', category: 'lookup', syntax: 'SORT(array, [sort_index], [sort_order])', apply: a => {
     const rows = matrix(a[0]).toArray()
@@ -1112,11 +1145,126 @@ export const FUNCTIONS: Record<string, FormulaFunction> = reg([
     const cols = int(a, 1, 1)
     const start = num(a, 2, 1)
     const step = num(a, 3, 1)
+    if (rows < 1 || cols < 1) throw new FormulaError('CALC')
+    if (rows * cols > 1000000) throw new FormulaError('NUM')
     const out: CellValue[][] = []
     for (let r = 0; r < rows; r++) {
       out.push(Array.from({length: cols}, (_, c) => start + (r * cols + c) * step))
     }
     return Matrix.of(out)
+  }},
+  {name: 'RANDARRAY', category: 'math', syntax: 'RANDARRAY([rows], [columns], [min], [max], [integer])', apply: a => {
+    const rows = int(a, 0, 1)
+    const cols = int(a, 1, 1)
+    const min = num(a, 2, 0)
+    const max = num(a, 3, 1)
+    const whole = bool(a, 4, false)
+    if (rows < 1 || cols < 1 || min > max) throw new FormulaError('VALUE')
+    const gen = () => whole
+      ? Math.floor(Math.random() * (Math.floor(max) - Math.ceil(min) + 1)) + Math.ceil(min)
+      : min + Math.random() * (max - min)
+    return Matrix.of(Array.from({length: rows}, () => Array.from({length: cols}, gen)))
+  }},
+  {name: 'SORTBY', category: 'lookup', syntax: 'SORTBY(array, by_array1, [sort_order1], …)', apply: a => {
+    const rows = matrix(a[0]).toArray()
+    const keys: Array<{vals: CellValue[]; ord: number}> = []
+    for (let i = 1; i < a.length; i += 2) {
+      const by = matrix(a[i])
+      const vals = by.cols === 1 ? by.col(0).values() : by.row(0).values()
+      if (vals.length !== rows.length) throw new FormulaError('VALUE')
+      keys.push({vals, ord: a[i + 1] !== undefined && int(a, i + 1, 1) < 0 ? -1 : 1})
+    }
+    const idx = rows.map((_, i) => i)
+    idx.sort((x, y) => {
+      for (const k of keys) {
+        const d = ignoreErr(() => compareValues(k.vals[x], k.vals[y]), 0)
+        if (d) return d * k.ord
+      }
+      return x - y
+    })
+    return Matrix.of(idx.map(i => rows[i]))
+  }},
+  {name: 'VSTACK', category: 'lookup', syntax: 'VSTACK(array1, [array2], …)', apply: a => {
+    const parts = a.map(v => matrix(v).toArray())
+    const width = Math.max(...parts.map(p => (p[0] ? p[0].length : 0)))
+    const out: CellValue[][] = []
+    for (const p of parts) {
+      for (const line of p) out.push(padLine(line, width))
+    }
+    return Matrix.of(out)
+  }},
+  {name: 'HSTACK', category: 'lookup', syntax: 'HSTACK(array1, [array2], …)', apply: a => {
+    const parts = a.map(v => matrix(v).toArray())
+    const height = Math.max(...parts.map(p => p.length))
+    const out: CellValue[][] = []
+    for (let r = 0; r < height; r++) {
+      const line: CellValue[] = []
+      for (const p of parts) {
+        const w = p[0] ? p[0].length : 0
+        line.push(...(p[r] ? padLine(p[r], w) : padLine([], w)))
+      }
+      out.push(line)
+    }
+    return Matrix.of(out)
+  }},
+  {name: 'TOCOL', category: 'lookup', syntax: 'TOCOL(array, [ignore], [scan_by_column])', apply: a => {
+    return Matrix.of(flatten(a).map(v => [v]))
+  }},
+  {name: 'TOROW', category: 'lookup', syntax: 'TOROW(array, [ignore], [scan_by_column])', apply: a => {
+    return Matrix.of([flatten(a)])
+  }},
+  {name: 'TAKE', category: 'lookup', syntax: 'TAKE(array, rows, [columns])', apply: a => {
+    let rows = matrix(a[0]).toArray()
+    const r = a[1] === undefined || a[1] === '' ? rows.length : int(a, 1)
+    rows = r >= 0 ? rows.slice(0, r) : rows.slice(Math.max(0, rows.length + r))
+    if (a[2] !== undefined && a[2] !== '') {
+      const c = int(a, 2)
+      rows = rows.map(line => (c >= 0 ? line.slice(0, c) : line.slice(Math.max(0, line.length + c))))
+    }
+    if (!rows.length || !rows[0].length) throw new FormulaError('CALC')
+    return Matrix.of(rows)
+  }},
+  {name: 'DROP', category: 'lookup', syntax: 'DROP(array, rows, [columns])', apply: a => {
+    let rows = matrix(a[0]).toArray()
+    const r = int(a, 1, 0)
+    rows = r >= 0 ? rows.slice(r) : rows.slice(0, Math.max(0, rows.length + r))
+    if (a[2] !== undefined && a[2] !== '') {
+      const c = int(a, 2)
+      rows = rows.map(line => (c >= 0 ? line.slice(c) : line.slice(0, Math.max(0, line.length + c))))
+    }
+    if (!rows.length || !rows[0].length) throw new FormulaError('CALC')
+    return Matrix.of(rows)
+  }},
+  {name: 'CHOOSECOLS', category: 'lookup', syntax: 'CHOOSECOLS(array, col_num1, [col_num2], …)', apply: a => {
+    const rows = matrix(a[0]).toArray()
+    const w = rows[0] ? rows[0].length : 0
+    const pick = a.slice(1).map((_, i) => {
+      const n = int(a, i + 1)
+      const k = n < 0 ? w + n : n - 1
+      if (n === 0 || k < 0 || k >= w) throw new FormulaError('VALUE')
+      return k
+    })
+    return Matrix.of(rows.map(line => pick.map(k => line[k])))
+  }},
+  {name: 'CHOOSEROWS', category: 'lookup', syntax: 'CHOOSEROWS(array, row_num1, [row_num2], …)', apply: a => {
+    const rows = matrix(a[0]).toArray()
+    return Matrix.of(a.slice(1).map((_, i) => {
+      const n = int(a, i + 1)
+      const k = n < 0 ? rows.length + n : n - 1
+      if (n === 0 || k < 0 || k >= rows.length) throw new FormulaError('VALUE')
+      return rows[k]
+    }))
+  }},
+  {name: 'TEXTSPLIT', category: 'text', syntax: 'TEXTSPLIT(text, col_delimiter, [row_delimiter], [ignore_empty])', apply: a => {
+    const text = str(a, 0)
+    const colDel = str(a, 1)
+    const rowDel = a[2] === undefined || a[2] === '' ? '' : str(a, 2)
+    const ignore = bool(a, 3, false)
+    const split = (t: string, d: string) => (d ? t.split(d) : [t])
+    let lines = split(text, rowDel).map(line => split(line, colDel))
+    if (ignore) lines = lines.map(l => l.filter(x => x !== '')).filter(l => l.length)
+    const width = Math.max(1, ...lines.map(l => l.length))
+    return Matrix.of(lines.map(l => padLine(l, width)))
   }},
 
   // ===== Информационные =====
@@ -1213,6 +1361,14 @@ const ALIASES: Record<string, string> = {
   'MODE.SNGL': 'MODE', 'RANK.EQ': 'RANK', 'PERCENTILE.INC': 'PERCENTILE',
   'QUARTILE.INC': 'QUARTILE', 'CEILING.PRECISE': 'CEILING.MATH', 'FLOOR.PRECISE': 'FLOOR.MATH'
 }
+// функции, результат которых может разлиться по соседним ячейкам
+const ARRAY_ALWAYS = ['SEQUENCE', 'RANDARRAY', 'TEXTSPLIT', 'OFFSET', 'INDIRECT']
+const ARRAY_ARGS = ['IF', 'IFS', 'IFERROR', 'IFNA', 'CHOOSE', 'SWITCH', 'INDEX', 'XLOOKUP',
+  'TRANSPOSE', 'UNIQUE', 'SORT', 'SORTBY', 'FILTER', 'VSTACK', 'HSTACK', 'TOCOL', 'TOROW',
+  'TAKE', 'DROP', 'CHOOSECOLS', 'CHOOSEROWS']
+for (const n of ARRAY_ALWAYS) if (FUNCTIONS[n]) FUNCTIONS[n].array = 'always'
+for (const n of ARRAY_ARGS) if (FUNCTIONS[n]) FUNCTIONS[n].array = 'args'
+
 for (const [alias, target] of Object.entries(ALIASES)) {
   FUNCTIONS[alias] = {...FUNCTIONS[target], name: alias}
 }

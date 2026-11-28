@@ -35,6 +35,14 @@ export const SORT_RANGE = 'SORT_RANGE'
 export const SET_FREEZE = 'SET_FREEZE'
 export const TOGGLE_GRID = 'TOGGLE_GRID'
 export const MOVE_RANGE = 'MOVE_RANGE'
+export const SET_NAMES = 'SET_NAMES'
+export const SET_COMMENT = 'SET_COMMENT'
+export const SET_VALIDATION = 'SET_VALIDATION'
+export const ADD_COND_FORMAT = 'ADD_COND_FORMAT'
+export const CLEAR_COND_FORMATS = 'CLEAR_COND_FORMATS'
+export const SET_AUTOFILTER = 'SET_AUTOFILTER'
+export const APPLY_FILTER = 'APPLY_FILTER'
+export const HIDE_LINES = 'HIDE_LINES'
 
 export type BorderStyle = 'thin' | 'medium' | 'thick' | 'dashed' | 'dotted' | 'double'
 
@@ -103,6 +111,79 @@ export interface ChartObject {
   y?: number
 }
 
+/** Именованный диапазон или константа книги («Диспетчер имён»). */
+export interface NamedRange {
+  name: string
+  /** Формула без '=' : "Лист1!$A$1:$A$10", "0.2", "SUM(Цены)". */
+  ref: string
+  comment?: string
+}
+
+export type CompareOperator =
+  | 'between' | 'notBetween' | 'equal' | 'notEqual'
+  | 'greaterThan' | 'lessThan' | 'greaterThanOrEqual' | 'lessThanOrEqual'
+
+export type ValidationType = 'list' | 'whole' | 'decimal' | 'date' | 'time' | 'textLength' | 'custom'
+
+/** Проверка данных (Данные → Проверка данных). */
+export interface DataValidation {
+  id: string
+  range: CellRange
+  type: ValidationType
+  operator?: CompareOperator
+  /**
+   * list: значения через запятую ("Да,Нет") или формула ("=$A$1:$A$5");
+   * остальные — число/дата или формула ("=B1").
+   */
+  formula1: string
+  formula2?: string
+  allowBlank?: boolean
+  errorStyle?: 'stop' | 'warning' | 'information'
+  errorTitle?: string
+  error?: string
+  promptTitle?: string
+  prompt?: string
+}
+
+/** Оформление, которое накладывает правило условного форматирования. */
+export interface CFStyle {
+  color?: string
+  backgroundColor?: string
+  fontWeight?: string
+  fontStyle?: string
+  textDecoration?: string
+}
+
+export type CFRule =
+  | {type: 'cellIs'; operator: CompareOperator; formula1: string; formula2?: string; style: CFStyle}
+  | {type: 'containsText'; operator: 'containsText' | 'notContains' | 'beginsWith' | 'endsWith'; text: string; style: CFStyle}
+  | {type: 'top10'; rank: number; percent?: boolean; bottom?: boolean; style: CFStyle}
+  | {type: 'aboveAverage'; below?: boolean; style: CFStyle}
+  | {type: 'duplicateValues'; unique?: boolean; style: CFStyle}
+  | {type: 'blanks'; not?: boolean; style: CFStyle}
+  | {type: 'expression'; formula: string; style: CFStyle}
+  | {type: 'colorScale'; colors: string[]}
+  | {type: 'dataBar'; color: string}
+
+/** Правило условного форматирования на диапазоне (выше в списке — приоритетнее). */
+export interface ConditionalFormat {
+  id: string
+  range: CellRange
+  rule: CFRule
+}
+
+/** Отбор по столбцу автофильтра: допустимые показанные значения ('' — пустые). */
+export interface ColumnFilter {
+  values: string[]
+}
+
+export interface AutoFilter {
+  /** Диапазон с шапкой (первая строка — кнопки фильтра). */
+  range: CellRange
+  /** Ключ — абсолютный индекс столбца. */
+  columns: Record<string, ColumnFilter>
+}
+
 /** Состояние одного листа таблицы. */
 export interface SheetState {
   name: string
@@ -125,6 +206,14 @@ export interface SheetState {
   defaultRowHeight?: number
   /** Скрыть линии сетки. */
   hideGrid?: boolean
+  /** Примечания к ячейкам. */
+  comments?: Record<CellId, string>
+  validations?: DataValidation[]
+  condFormats?: ConditionalFormat[]
+  autoFilter?: AutoFilter
+  /** Скрытые строки/столбцы (вручную или фильтром). */
+  hiddenRows?: Record<string, true>
+  hiddenCols?: Record<string, true>
 }
 
 /** Документ: несколько листов + общие поля. */
@@ -135,6 +224,8 @@ export interface AppState {
   currentStyles: CellStyles
   activeSheet: number
   sheets: SheetState[]
+  /** Именованные диапазоны книги. */
+  names?: NamedRange[]
 }
 
 // --- Полезные нагрузки экшенов ---
@@ -237,7 +328,7 @@ export interface SetBordersData {
 
 export interface ClearRangeData {
   range: CellRange
-  what: 'contents' | 'formats' | 'all'
+  what: 'contents' | 'formats' | 'all' | 'comments'
 }
 
 export interface AutofillData {
@@ -250,6 +341,38 @@ export interface SortRangeData {
   col: number
   asc: boolean
   header: boolean
+  /** Готовый порядок строк (по вычисленным значениям) — иначе сортировка по сырым. */
+  order?: number[]
+}
+
+export interface SetCommentData {
+  id: CellId
+  /** null — удалить примечание. */
+  text: string | null
+}
+
+export interface SetValidationData {
+  range: CellRange
+  /** null — снять проверку с диапазона. */
+  rule: Omit<DataValidation, 'id' | 'range'> | null
+}
+
+export interface ClearCondFormatsData {
+  /** null — со всего листа. */
+  range: CellRange | null
+}
+
+export interface ApplyFilterData {
+  columns: Record<string, ColumnFilter>
+  /** Строки диапазона, которые нужно скрыть (остальные в диапазоне показываются). */
+  hidden: number[]
+}
+
+export interface HideLinesData {
+  axis: 'row' | 'col'
+  from: number
+  to: number
+  hidden: boolean
 }
 
 export interface MoveRangeData {
@@ -275,7 +398,7 @@ export type Action =
   | {type: typeof RENAME_SHEET; data: RenameSheetData}
   | {type: typeof DELETE_SHEET; data: number}
   | {type: typeof DUPLICATE_SHEET; data: number}
-  | {type: typeof IMPORT_SHEETS; data: {title: string; sheets: SheetState[]}}
+  | {type: typeof IMPORT_SHEETS; data: {title: string; sheets: SheetState[]; names?: NamedRange[]}}
   | {type: typeof SET_COL_TITLE; data: SetTitleData}
   | {type: typeof SET_ROW_TITLE; data: SetTitleData}
   | {type: typeof ADD_TABLE; data: AddTableData}
@@ -297,3 +420,11 @@ export type Action =
   | {type: typeof SET_FREEZE; data: {rows: number; cols: number}}
   | {type: typeof TOGGLE_GRID}
   | {type: typeof MOVE_RANGE; data: MoveRangeData}
+  | {type: typeof SET_NAMES; data: NamedRange[]}
+  | {type: typeof SET_COMMENT; data: SetCommentData}
+  | {type: typeof SET_VALIDATION; data: SetValidationData}
+  | {type: typeof ADD_COND_FORMAT; data: {range: CellRange; rule: CFRule}}
+  | {type: typeof CLEAR_COND_FORMATS; data: ClearCondFormatsData}
+  | {type: typeof SET_AUTOFILTER; data: CellRange | null}
+  | {type: typeof APPLY_FILTER; data: ApplyFilterData}
+  | {type: typeof HIDE_LINES; data: HideLinesData}

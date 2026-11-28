@@ -3,8 +3,10 @@
 
 import {emptySheet} from '@/redux/initialState'
 import {defaultCols, defaultRows} from '@/constants'
-import type {CellRange, CellStyles, SheetState} from '@/redux/types'
-import {createEvaluator} from '@core/formula/evaluator'
+import type {
+  CFRule, CFStyle, CellRange, CellStyles, ChartObject, CompareOperator, DataValidation, NamedRange, SheetState
+} from '@/redux/types'
+import {createEvaluator, mayReturnArray} from '@core/formula/evaluator'
 import {parseFormula} from '@core/formula/parser'
 import type {Node} from '@core/formula/parser'
 import {FUNCTIONS} from '@core/formula/functions'
@@ -15,7 +17,10 @@ import {lettersToCol} from '@core/formula/cellRef'
 import {decodeText, parseCsv} from '@core/xlsx/csv'
 import {fromExcelStyle} from '@core/xlsx/styles'
 import type {DefaultFont, XStyle} from '@core/xlsx/styles'
-import {parseThemeColors} from '@core/xlsx/theme'
+import {parseThemeColors, resolveColor} from '@core/xlsx/theme'
+import type {XlsxColor} from '@core/xlsx/theme'
+import {parseChartXml, parseDrawingXml, parseRels, parseSheetRange, resolvePath} from '@core/xlsx/charts'
+import type {ParsedChart, ParsedAnchor} from '@core/xlsx/charts'
 import {loadExcelJS, loadXlsx} from '@core/xlsx/lib'
 import type {XlsxLib} from '@core/xlsx/lib'
 
@@ -34,6 +39,8 @@ export interface ImportResult {
   title: string
   sheets: SheetState[]
   warnings: ImportWarning[]
+  /** Именованные диапазоны книги. */
+  names?: NamedRange[]
 }
 
 const EPOCH = Date.UTC(1899, 11, 30)
@@ -64,9 +71,16 @@ function numberToRaw(n: number): string {
   return String(Number(n.toPrecision(15)))
 }
 
+/** Имена книги, известные при импорте (для проверки формул). */
+let knownNames = new Set<string>()
+
 /** Формулу можно оставить живой: все функции и листы известны. */
 function supportedFormula(node: Node, sheetNames: Set<string>, unknown: Set<string>): boolean {
   switch (node.k) {
+    case 'ii':
+      return supportedFormula(node.a, sheetNames, unknown)
+    case 'spill':
+      return node.sheet === undefined || sheetNames.has(node.sheet.toLowerCase())
     case 'call': {
       let ok = !!FUNCTIONS[node.name]
       if (!ok) unknown.add(node.name)
@@ -74,6 +88,7 @@ function supportedFormula(node: Node, sheetNames: Set<string>, unknown: Set<stri
       return ok
     }
     case 'name':
+      if (knownNames.has(node.name.toUpperCase())) return true
       unknown.add(node.name)
       return false
     case 'ref':
@@ -95,7 +110,9 @@ const VOLATILE = /\b(TODAY|NOW|RAND|RANDBETWEEN|OFFSET|INDIRECT)\s*\(/i
 
 function sameValue(ours: CellValue, theirs: CellValue): boolean {
   if (theirs instanceof FormulaError || ours instanceof FormulaError) {
-    return theirs instanceof FormulaError && ours instanceof FormulaError && theirs.code === ours.code
+    if (!(theirs instanceof FormulaError && ours instanceof FormulaError)) return false
+    // #SPILL!/#CALC! Excel хранит в кэше как #VALUE! (плюс метаданные)
+    return theirs.code === ours.code || (theirs.code === 'VALUE' && (ours.code === 'SPILL' || ours.code === 'CALC'))
   }
   if (typeof theirs === 'number') {
     const x = typeof ours === 'number' ? ours : ours === null ? 0 : NaN
@@ -110,17 +127,44 @@ interface Pending {
   id: string
   cached: CellValue
   cachedRaw: string
+  /** Обычная (не массивная) формула старого Excel: разлива быть не должно. */
+  legacy?: boolean
+}
+
+/** «=A1:A3*2» из старого файла -> «=@(A1:A3*2)»: неявное пересечение вместо разлива. */
+function withIntersection(raw: string): string {
+  const body = raw.slice(1)
+  return /^(?:(?:'[^']+'|[^!(]+)!)?\$?[A-Za-z]{1,3}\$?\d+:\$?[A-Za-z]{1,3}\$?\d+$/.test(body)
+    ? '=@' + body
+    : '=@(' + body + ')'
 }
 
 /**
  * Формулы, которые наш движок считает иначе, чем Excel, заменяем значением из файла —
  * лучше верные данные, чем «живая» неверная формула.
  */
-function verifyFormulas(sheets: SheetState[], pending: Pending[]): number {
+function verifyFormulas(sheets: SheetState[], pending: Pending[], names: NamedRange[] = []): number {
   let replaced = 0
+  // старые формулы, которые наш движок разлил бы, получают неявное пересечение (как в Excel 365)
+  const legacy = pending.filter(p => p.legacy)
+  if (legacy.length) {
+    const lookup = new Map(names.map(n => [n.name.toUpperCase(), n.ref]))
+    const ev = createEvaluator(sheets, names)
+    for (const p of legacy) {
+      const raw = sheets[p.sheet].dataState[p.id]
+      if (!raw) continue
+      try {
+        if (!mayReturnArray(parseFormula(raw.slice(1)), n => lookup.get(n.toUpperCase()))) continue
+      } catch {
+        continue
+      }
+      const [r, c] = p.id.split(':').map(Number)
+      if (ev.spillRangeOf(p.sheet, r, c)) sheets[p.sheet].dataState[p.id] = withIntersection(raw)
+    }
+  }
   const left = pending.filter(p => !VOLATILE.test(sheets[p.sheet].dataState[p.id] || ''))
   for (let pass = 0; pass < 4 && left.length; pass++) {
-    const ev = createEvaluator(sheets)
+    const ev = createEvaluator(sheets, names)
     let changed = false
     for (let i = left.length - 1; i >= 0; i--) {
       const p = left[i]
@@ -174,26 +218,302 @@ function richText(v: {richText?: Array<{text: string}>}): string {
   return (v.richText || []).map(r => r.text).join('')
 }
 
-/** Шрифт по умолчанию книги — первый шрифт в xl/styles.xml (стиль «Обычный»). */
-async function detectDefaultFont(buffer: ArrayBuffer): Promise<DefaultFont> {
-  const fallback = {name: 'Calibri', size: 11}
+interface SheetExtras {
+  /** Проверка данных прямо из XML (ExcelJS портит формулы-ссылки). */
+  validations: DataValidation[]
+  charts: Array<ParsedChart & ParsedAnchor>
+  /** Отборы автофильтра: номер столбца внутри диапазона -> значения ('' — пустые). */
+  filters: Map<number, string[]>
+}
+
+interface ZipExtras {
+  font: DefaultFont
+  names: NamedRange[]
+  sheets: Map<string, SheetExtras>
+}
+
+const unxml = (s: string) => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'").replace(/&amp;/g, '&')
+
+/**
+ * То, что ExcelJS не читает: шрифт «Обычного» стиля, именованные диапазоны,
+ * графики (DrawingML) и отборы автофильтра.
+ */
+async function readZipExtras(buffer: ArrayBuffer, warnings: ImportWarning[]): Promise<ZipExtras> {
+  const out: ZipExtras = {font: {name: 'Calibri', size: 11}, names: [], sheets: new Map()}
+  let zip
   try {
     const JSZip = (await import('jszip')).default
-    const zip = await JSZip.loadAsync(buffer)
-    const xml = await zip.file('xl/styles.xml')?.async('string')
-    const font = xml && /<fonts[^>]*>\s*<font\b[^>]*>([\s\S]*?)<\/font>/.exec(xml)
-    if (!font) return fallback
-    const size = /<sz val="([\d.]+)"/.exec(font[1])
-    const name = /<name val="([^"]+)"/.exec(font[1])
-    return {name: name ? name[1] : fallback.name, size: size ? Number(size[1]) : fallback.size}
+    zip = await JSZip.loadAsync(buffer)
   } catch {
-    return fallback
+    return out
   }
+  const read = (path: string) => zip.file(path)?.async('string') ?? Promise.resolve(undefined)
+  try {
+    const xml = await read('xl/styles.xml')
+    const font = xml && /<fonts[^>]*>\s*<font\b[^>]*>([\s\S]*?)<\/font>/.exec(xml)
+    if (font) {
+      const size = /<sz val="([\d.]+)"/.exec(font[1])
+      const name = /<name val="([^"]+)"/.exec(font[1])
+      out.font = {name: name ? name[1] : 'Calibri', size: size ? Number(size[1]) : 11}
+    }
+  } catch {
+    // шрифт по умолчанию
+  }
+  const wbXml = await read('xl/workbook.xml')
+  if (!wbXml) return out
+  for (const m of wbXml.matchAll(/<definedName\b([^>]*)>([\s\S]*?)<\/definedName>/g)) {
+    const name = /name="([^"]+)"/.exec(m[1])?.[1]
+    if (!name || /^_xl(nm|fn|ws)\./i.test(name) || /hidden="(1|true)"/.test(m[1])) continue
+    const ref = stripXlfn(unxml(m[2]).trim())
+    if (!ref || /#REF!/.test(ref) || /\[\d+\]/.test(ref)) continue // битые и внешние ссылки
+    if (!out.names.some(n => n.name.toUpperCase() === unxml(name).toUpperCase())) out.names.push({name: unxml(name), ref})
+  }
+  const wbRels = parseRels((await read('xl/_rels/workbook.xml.rels')) || '')
+  let charts = 0
+  for (const m of wbXml.matchAll(/<sheet\b([^>]*)\/?>/g)) {
+    const name = unxml(/name="([^"]*)"/.exec(m[1])?.[1] || '')
+    const rid = /r:id="([^"]+)"/.exec(m[1])?.[1] || ''
+    const rel = wbRels.get(rid)
+    if (!rel) continue
+    const path = resolvePath('xl/workbook.xml', rel.target)
+    const extras: SheetExtras = {validations: [], charts: [], filters: new Map()}
+    out.sheets.set(name.toLowerCase(), extras)
+    const xml = await read(path)
+    if (!xml) continue
+    extras.validations = parseValidationsXml(xml)
+    const af = /<autoFilter\b[^>]*>([\s\S]*?)<\/autoFilter>/.exec(xml)
+    if (af) {
+      for (const fc of af[1].matchAll(/<filterColumn colId="(\d+)"[^>]*>([\s\S]*?)<\/filterColumn>/g)) {
+        const fl = /<filters\b([^>]*)>([\s\S]*?)<\/filters>|<filters\b([^>]*)\/>/.exec(fc[2])
+        if (!fl) continue
+        const values = [...(fl[2] || '').matchAll(/<filter val="([^"]*)"/g)].map(x => unxml(x[1]))
+        if (/blank="(1|true)"/.test(fl[1] || fl[3] || '')) values.push('')
+        extras.filters.set(+fc[1], values)
+      }
+    }
+    const drawingRid = /<drawing r:id="([^"]+)"/.exec(xml)?.[1]
+    if (!drawingRid) continue
+    const dir = path.slice(0, path.lastIndexOf('/'))
+    const sheetRels = parseRels((await read(`${dir}/_rels/${path.slice(path.lastIndexOf('/') + 1)}.rels`)) || '')
+    const drel = sheetRels.get(drawingRid)
+    if (!drel) continue
+    const drawingPath = resolvePath(path, drel.target)
+    const drawing = await read(drawingPath)
+    if (!drawing) continue
+    const ddir = drawingPath.slice(0, drawingPath.lastIndexOf('/'))
+    const drels = parseRels((await read(`${ddir}/_rels/${drawingPath.slice(drawingPath.lastIndexOf('/') + 1)}.rels`)) || '')
+    for (const anchor of parseDrawingXml(drawing)) {
+      const crel = drels.get(anchor.rid)
+      if (!crel) continue
+      const chartText = await read(resolvePath(drawingPath, crel.target))
+      const parsed = chartText ? parseChartXml(chartText) : null
+      if (parsed) {
+        extras.charts.push({...parsed, ...anchor})
+        charts++
+      }
+    }
+  }
+  if (charts) warnings.push({key: 'import.charts', params: {count: charts}})
+  return out
 }
 
 /** Снимает служебные префиксы новых функций: _xlfn.XLOOKUP -> XLOOKUP. */
 export function stripXlfn(formula: string): string {
   return formula.replace(/_xl(?:fn|ws)\./gi, '').replace(/_xlfn\./gi, '')
+      // ANCHORARRAY(D1) -> D1#, SINGLE(x) -> @x — как их показывает Excel
+      .replace(/(?<![\w.])ANCHORARRAY\(((?:'(?:[^']|'')+'!|[^()!,;\s"]+!)?\$?[A-Za-z]{1,3}\$?\d+)\)/gi, '$1#')
+      .replace(/(?<![\w.])SINGLE\((\$?[A-Za-z]{1,3}\$?\d+(?::\$?[A-Za-z]{1,3}\$?\d+)?)\)/gi, '@$1')
+      .replace(/(?<![\w.])SINGLE\(/gi, '@(')
+}
+
+// ---------------- функции Excel из ExcelJS: проверка, правила, примечания ----------------
+
+const OPS = new Set<CompareOperator>(['between', 'notBetween', 'equal', 'notEqual', 'greaterThan',
+  'lessThan', 'greaterThanOrEqual', 'lessThanOrEqual'])
+
+/** Прямоугольники из набора ячеек (жадно: вниз, потом вправо). */
+export function cellsToRanges(cells: Array<[number, number]>): CellRange[] {
+  const set = new Set(cells.map(([r, c]) => `${r}:${c}`))
+  const sorted = [...cells].sort((a, b) => a[1] - b[1] || a[0] - b[0])
+  const out: CellRange[] = []
+  for (const [r, c] of sorted) {
+    if (!set.has(`${r}:${c}`)) continue
+    let r2 = r
+    while (set.has(`${r2 + 1}:${c}`)) r2++
+    let c2 = c
+    const colFull = (cc: number) => {
+      for (let i = r; i <= r2; i++) if (!set.has(`${i}:${cc}`)) return false
+      return true
+    }
+    while (colFull(c2 + 1)) c2++
+    for (let i = r; i <= r2; i++) for (let j = c; j <= c2; j++) set.delete(`${i}:${j}`)
+    out.push({r1: r, c1: c, r2, c2})
+  }
+  return out
+}
+
+/** Операнд из файла -> наш текст: формула получает '=', текст в кавычках — без них. */
+function operandIn(v: unknown): string {
+  if (v instanceof Date) return serialToDateText((v.getTime() - EPOCH) / DAY)
+  if (typeof v === 'number') return numberToRaw(v)
+  const t = String(v ?? '').trim()
+  if (/^"[\s\S]*"$/.test(t)) return t.slice(1, -1).replace(/""/g, '"')
+  if (t === '' || parseNumberLike(t)) return t
+  return '=' + stripXlfn(t)
+}
+
+function parseNumberLike(t: string): boolean {
+  return /^-?\d+(\.\d+)?(e[-+]?\d+)?$/i.test(t)
+}
+
+const DV_TYPES = new Set(['list', 'whole', 'decimal', 'date', 'time', 'textLength', 'custom'])
+
+/** <dataValidation> (и x14-вариант из extLst — для списков с других листов). */
+export function parseValidationsXml(xml: string): DataValidation[] {
+  const out: DataValidation[] = []
+  const attr = (a: string, n: string) => {
+    const m = new RegExp(`\\b${n}="([^"]*)"`).exec(a)
+    return m ? unxml(m[1]) : undefined
+  }
+  const blocks = [...xml.matchAll(/<(x14:)?dataValidation\b([^>]*)>([\s\S]*?)<\/\1?dataValidation>/g)]
+  for (const b of blocks) {
+    const a = b[2]
+    const inner = b[3]
+    const type = attr(a, 'type') || 'any'
+    if (!DV_TYPES.has(type)) continue
+    const formula = (n: number) => {
+      const m = new RegExp(`<(?:x14:)?formula${n}>\\s*(?:<xm:f>)?([\\s\\S]*?)(?:</xm:f>)?\\s*</(?:x14:)?formula${n}>`).exec(inner)
+      return m ? unxml(m[1]).trim() : undefined
+    }
+    const sqref = attr(a, 'sqref') || /<xm:sqref>([\s\S]*?)<\/xm:sqref>/.exec(inner)?.[1] || ''
+    const f1 = formula(1)
+    if (f1 === undefined) continue
+    const f2 = formula(2)
+    const value = (f: string): string => {
+      if (/^"[\s\S]*"$/.test(f)) return f.slice(1, -1).replace(/""/g, '"')
+      if (/^-?\d+(\.\d+)?(e[-+]?\d+)?$/i.test(f)) {
+        return type === 'date' ? serialToDateText(+f) : numberToRaw(+f)
+      }
+      return '=' + stripXlfn(f)
+    }
+    const rule: Omit<DataValidation, 'id' | 'range'> = {
+      type: type as DataValidation['type'],
+      formula1: type === 'list' && /^"/.test(f1) ? f1.slice(1, -1).replace(/""/g, '"') : value(f1)
+    }
+    if (type === 'custom' && !rule.formula1.startsWith('=')) rule.formula1 = '=' + rule.formula1
+    if (type !== 'list' && type !== 'custom') {
+      const op = attr(a, 'operator') as CompareOperator | undefined
+      rule.operator = op && OPS.has(op) ? op : 'between'
+      if (f2 !== undefined) rule.formula2 = value(f2)
+    }
+    rule.allowBlank = /^(1|true)$/.test(attr(a, 'allowBlank') || '')
+    const style = attr(a, 'errorStyle')
+    if (style === 'warning' || style === 'information') rule.errorStyle = style
+    for (const k of ['errorTitle', 'error', 'promptTitle', 'prompt'] as const) {
+      const v = attr(a, k)
+      if (v) rule[k] = v
+    }
+    for (const part of sqref.trim().split(/\s+/)) {
+      const g = decodeRef(part)
+      if (!g || g.r1 >= MAX_ROWS || g.c1 >= MAX_COLS) continue
+      out.push({...rule, id: `dv${out.length}`, range: {...g, r2: Math.min(g.r2, MAX_ROWS - 1), c2: Math.min(g.c2, MAX_COLS - 1)}})
+    }
+  }
+  return out
+}
+
+function cfStyleIn(style: any, theme: string[]): CFStyle {
+  const out: CFStyle = {}
+  const font = style?.font
+  if (font) {
+    const color = resolveColor(font.color as XlsxColor | undefined, theme)
+    if (color) out.color = color
+    if (font.bold) out.fontWeight = 'bold'
+    if (font.italic) out.fontStyle = 'italic'
+    const deco = [font.underline ? 'underline' : '', font.strike ? 'line-through' : ''].filter(Boolean).join(' ')
+    if (deco) out.textDecoration = deco
+  }
+  const fill = style?.fill
+  if (fill) {
+    const bg = resolveColor((fill.bgColor || fill.fgColor) as XlsxColor | undefined, theme)
+    if (bg) out.backgroundColor = bg
+  }
+  return out
+}
+
+function cfRuleIn(rule: any, theme: string[]): CFRule | null {
+  const style = cfStyleIn(rule.style, theme)
+  const f = (rule.formulae || []) as unknown[]
+  switch (rule.type) {
+    case 'cellIs':
+      if (!OPS.has(rule.operator) || f[0] === undefined) return null
+      return {
+        type: 'cellIs', operator: rule.operator, formula1: operandIn(f[0]),
+        ...(f[1] !== undefined ? {formula2: operandIn(f[1])} : {}), style
+      }
+    case 'containsText':
+    case 'notContainsText':
+    case 'beginsWith':
+    case 'endsWith': {
+      const op = rule.operator === 'notContains' || rule.type === 'notContainsText' ? 'notContains'
+        : rule.type === 'beginsWith' || rule.operator === 'beginsWith' ? 'beginsWith'
+          : rule.type === 'endsWith' || rule.operator === 'endsWith' ? 'endsWith' : 'containsText'
+      if (rule.text === undefined) return null
+      return {type: 'containsText', operator: op, text: String(rule.text), style}
+    }
+    case 'top10':
+      return {type: 'top10', rank: rule.rank || 10, percent: !!rule.percent, bottom: !!rule.bottom, style}
+    case 'aboveAverage':
+      return {type: 'aboveAverage', below: rule.aboveAverage === false, style}
+    case 'duplicateValues':
+    case 'uniqueValues':
+      return {type: 'duplicateValues', unique: rule.type === 'uniqueValues', style}
+    case 'containsBlanks':
+    case 'notContainsBlanks':
+      return {type: 'blanks', not: rule.type === 'notContainsBlanks', style}
+    case 'expression':
+      return f[0] === undefined ? null : {type: 'expression', formula: '=' + stripXlfn(String(f[0])), style}
+    case 'colorScale': {
+      const colors = ((rule.color || []) as XlsxColor[]).map(c => resolveColor(c, theme) || '#FFFFFF')
+      return colors.length >= 2 ? {type: 'colorScale', colors: colors.slice(0, 3)} : null
+    }
+    case 'dataBar': {
+      const color = resolveColor(rule.color as XlsxColor | undefined, theme)
+      return {type: 'dataBar', color: color || '#638EC6'}
+    }
+    default:
+      return null
+  }
+}
+
+function condFormatsFrom(ws: AnyWs, theme: string[]): SheetState['condFormats'] {
+  const list: Array<{priority: number; range: CellRange; rule: CFRule}> = []
+  for (const cf of (ws.conditionalFormattings || []) as any[]) {
+    const ranges = String(cf.ref || '').split(/\s+/).map(decodeRef).filter((g): g is CellRange => !!g)
+    for (const rule of cf.rules || []) {
+      const ours = cfRuleIn(rule, theme)
+      if (!ours) continue
+      for (const range of ranges) {
+        list.push({priority: rule.priority ?? 999, range: {...range, r2: Math.min(range.r2, MAX_ROWS - 1), c2: Math.min(range.c2, MAX_COLS - 1)}, rule: ours})
+      }
+    }
+  }
+  return list.sort((a, b) => a.priority - b.priority)
+      .map((x, i) => ({id: `cf${i}`, range: x.range, rule: x.rule}))
+}
+
+function noteText(note: unknown): string {
+  if (!note) return ''
+  if (typeof note === 'string') return note
+  const texts = (note as {texts?: Array<{text: string}>}).texts
+  return Array.isArray(texts) ? texts.map(t => t.text).join('') : ''
+}
+
+function colLetters(n: number): string {
+  let s = ''
+  for (let x = n; x > 0; x = Math.floor((x - 1) / 26)) s = String.fromCharCode(65 + ((x - 1) % 26)) + s
+  return s
 }
 
 function sheetFromExcelJS(
@@ -204,7 +524,8 @@ function sheetFromExcelJS(
     sheetNames: Set<string>,
     pending: Pending[],
     unknown: Set<string>,
-    warnings: ImportWarning[]
+    warnings: ImportWarning[],
+    extras?: SheetExtras
 ): SheetState {
   const sheet = emptySheet(ws.name)
   const defColChars = ws.properties?.defaultColWidth ?? 8.43
@@ -218,11 +539,15 @@ function sheetFromExcelJS(
 
   const cols: any[] = ws.columns || []
   cols.forEach((col: any, c: number) => {
-    if (col && col.width && !col.hidden && c < MAX_COLS) {
+    if (!col || c >= MAX_COLS) return
+    if (col.hidden) {
+      sheet.hiddenCols = {...sheet.hiddenCols, [c]: true}
+    } else if (col.width) {
       const px = Math.round(col.width * 7 + 5)
       if (Math.abs(px - sheet.defaultColWidth!) > 1) sheet.colState[c] = Math.min(px, 1000)
     }
   })
+  const arrays: CellRange[] = []
 
   ws.eachRow({includeEmpty: true}, (row: any, rowNumber: number) => {
     const r = rowNumber - 1
@@ -230,7 +555,9 @@ function sheetFromExcelJS(
       truncated = true
       return
     }
-    if (row.height && !row.hidden) {
+    if (row.hidden) {
+      ;(sheet.hiddenRows ||= {})[r] = true
+    } else if (row.height) {
       const px = Math.round(row.height * 4 / 3)
       if (Math.abs(px - sheet.defaultRowHeight!) > 1) sheet.rowState[r] = Math.min(px, 600)
     }
@@ -249,6 +576,8 @@ function sheetFromExcelJS(
       }
       // скрытые ячейки объединения отдают значение главной — пропускаем
       if (cell.type === 1) return
+      const note = noteText(cell.note)
+      if (note) (sheet.comments ||= {})[id] = note
       const v = cell.value
       let raw = ''
       if (v === null || v === undefined) {
@@ -286,10 +615,15 @@ function sheetFromExcelJS(
               live = false
             }
           }
+          const isArray = v.shareType === 'array'
+          if (isArray && v.ref) {
+            const g = decodeRef(String(v.ref))
+            if (g && (g.r1 !== g.r2 || g.c1 !== g.c2)) arrays.push(g)
+          }
           if (live && formula) {
             raw = '=' + formula
             if (v.result !== undefined) {
-              pending.push({sheet: sheetIndex, id, cached: res.value, cachedRaw: res.raw})
+              pending.push({sheet: sheetIndex, id, cached: res.value, cachedRaw: res.raw, legacy: !isArray})
             }
           } else {
             raw = res.raw
@@ -326,6 +660,53 @@ function sheetFromExcelJS(
     maxCol = Math.max(maxCol, merge.c2)
   }
 
+  // массивные формулы: значения в области разлива — кэш Excel, их пересчитает наш движок
+  for (const g of arrays) {
+    const live = (sheet.dataState[`${g.r1}:${g.c1}`] || '').startsWith('=')
+    if (!live) continue
+    for (let r = g.r1; r <= g.r2; r++) {
+      for (let c = g.c1; c <= g.c2; c++) {
+        if (r !== g.r1 || c !== g.c1) delete sheet.dataState[`${r}:${c}`]
+      }
+    }
+  }
+  if (extras?.validations.length) sheet.validations = extras.validations
+  const condFormats = condFormatsFrom(ws, theme)
+  if (condFormats?.length) sheet.condFormats = condFormats
+  const af = ws.autoFilter
+  if (af) {
+    const g = typeof af === 'string'
+      ? decodeRef(af)
+      : af.from && af.to
+        ? decodeRef(`${typeof af.from === 'string' ? af.from : colLetters(af.from.column) + af.from.row}:${typeof af.to === 'string' ? af.to : colLetters(af.to.column) + af.to.row}`)
+        : null
+    if (g) {
+      const columns: Record<string, {values: string[]}> = {}
+      for (const [colId, values] of extras?.filters || []) columns[g.c1 + colId] = {values}
+      sheet.autoFilter = {range: g, columns}
+    }
+  }
+  if (extras?.charts.length) {
+    const colPx = (i: number) => (sheet.hiddenCols?.[i] ? 0 : sheet.colState[i] ?? sheet.defaultColWidth!)
+    const rowPx = (i: number) => (sheet.hiddenRows?.[i] ? 0 : sheet.rowState[i] ?? sheet.defaultRowHeight!)
+    let n = 0
+    for (const ch of extras.charts) {
+      const ranges = ch.refs.map(parseSheetRange)
+          .filter((x): x is NonNullable<typeof x> => !!x && x.sheet.toLowerCase() === ws.name.toLowerCase())
+          .map(x => x.range)
+      if (!ranges.length) continue
+      const range = ranges.reduce((a, b) => ({
+        r1: Math.min(a.r1, b.r1), c1: Math.min(a.c1, b.c1), r2: Math.max(a.r2, b.r2), c2: Math.max(a.c2, b.c2)
+      }))
+      let x = 46 + ch.colOff
+      for (let i = 0; i < ch.col; i++) x += colPx(i)
+      let y = 22 + ch.rowOff
+      for (let i = 0; i < ch.row; i++) y += rowPx(i)
+      const chart: ChartObject = {id: `cht${sheetIndex}x${n++}`, type: ch.type, title: ch.title, range, x: Math.round(x), y: Math.round(y)}
+      sheet.charts.push(chart)
+    }
+  }
+
   const view = (ws.views || [])[0]
   if (view && view.state === 'frozen' && (view.xSplit || view.ySplit)) {
     sheet.freeze = {rows: view.ySplit || 0, cols: view.xSplit || 0}
@@ -338,27 +719,40 @@ function sheetFromExcelJS(
   return sheet
 }
 
-async function parseWithExcelJS(buffer: ArrayBuffer, warnings: ImportWarning[]): Promise<SheetState[]> {
+async function parseWithExcelJS(
+    buffer: ArrayBuffer, warnings: ImportWarning[]
+): Promise<{sheets: SheetState[]; names: NamedRange[]}> {
   const ExcelJS = await loadExcelJS()
   const wb = new ExcelJS.Workbook()
   await wb.xlsx.load(buffer)
   const anyWb = wb as any
   const theme = parseThemeColors(anyWb._themes?.theme1)
-  const def = await detectDefaultFont(buffer)
+  const extras = await readZipExtras(buffer, warnings)
+  const def = extras.font
+  knownNames = new Set(extras.names.map(n => n.name.toUpperCase()))
   const worksheets: AnyWs[] = anyWb.worksheets.filter((ws: AnyWs) => ws.state !== 'veryHidden')
   const names = new Set<string>(worksheets.map((ws: AnyWs) => String(ws.name).toLowerCase()))
   const pending: Pending[] = []
   const unknown = new Set<string>()
   const sheets = worksheets.map((ws: AnyWs, i: number) =>
-    sheetFromExcelJS(ws, theme, def, i, names, pending, unknown, warnings))
-  const replaced = verifyFormulas(sheets, pending)
+    sheetFromExcelJS(ws, theme, def, i, names, pending, unknown, warnings, extras.sheets.get(String(ws.name).toLowerCase())))
+  // имена, ссылающиеся на неизвестные листы, бесполезны
+  const bookNames = extras.names.filter(n => {
+    try {
+      return supportedFormula(parseFormula(n.ref), names, new Set())
+    } catch {
+      return false
+    }
+  })
+  knownNames = new Set()
+  const replaced = verifyFormulas(sheets, pending, bookNames)
   if (unknown.size) {
     warnings.push({key: 'import.unknownFunctions', params: {list: [...unknown].slice(0, 12).join(', ')}})
   }
   if (replaced) {
     warnings.push({key: 'import.formulasReplaced', params: {count: replaced}})
   }
-  return sheets
+  return {sheets, names: bookNames}
 }
 /* eslint-enable @typescript-eslint/no-explicit-any */
 
@@ -504,11 +898,13 @@ export async function parseSpreadsheetFile(file: File): Promise<ImportResult> {
   }
 
   let sheets: SheetState[]
+  let names: NamedRange[] = []
   const isZip = new Uint8Array(buffer.slice(0, 2))[0] === 0x50 // 'PK' — OOXML
   if (isZip && !/\.ods$/i.test(file.name)) {
     try {
-      sheets = await parseWithExcelJS(buffer, warnings)
+      ;({sheets, names} = await parseWithExcelJS(buffer, warnings))
     } catch (e) {
+      knownNames = new Set()
       // нестандартный/strict OOXML — пробуем SheetJS
       warnings.length = 0
       sheets = await parseWithSheetJS(buffer, warnings)
@@ -516,7 +912,7 @@ export async function parseSpreadsheetFile(file: File): Promise<ImportResult> {
   } else {
     sheets = await parseWithSheetJS(buffer, warnings)
   }
-  return {title, sheets: sheets.length ? sheets : [emptySheet()], warnings}
+  return {title, sheets: sheets.length ? sheets : [emptySheet()], warnings, ...(names.length ? {names} : {})}
 }
 
 /** Совместимое имя. */

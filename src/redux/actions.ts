@@ -34,7 +34,15 @@ import {
   SORT_RANGE,
   SET_FREEZE,
   TOGGLE_GRID,
-  MOVE_RANGE
+  MOVE_RANGE,
+  SET_NAMES,
+  SET_COMMENT,
+  SET_VALIDATION,
+  ADD_COND_FORMAT,
+  CLEAR_COND_FORMATS,
+  SET_AUTOFILTER,
+  APPLY_FILTER,
+  HIDE_LINES
 } from '@/redux/types'
 import type {
   Action,
@@ -60,7 +68,13 @@ import type {
   ClearRangeData,
   AutofillData,
   SortRangeData,
-  MoveRangeData
+  MoveRangeData,
+  NamedRange,
+  SetCommentData,
+  SetValidationData,
+  CFRule,
+  ApplyFilterData,
+  HideLinesData
 } from '@/redux/types'
 
 export function tableResize(data: ResizeData): Action {
@@ -119,7 +133,7 @@ export function duplicateSheet(index: number): Action {
   return {type: DUPLICATE_SHEET, data: index}
 }
 
-export function importSheets(data: {title: string; sheets: SheetState[]}): Action {
+export function importSheets(data: {title: string; sheets: SheetState[]; names?: NamedRange[]}): Action {
   return {type: IMPORT_SHEETS, data}
 }
 
@@ -213,4 +227,36 @@ export function toggleGrid(): Action {
 
 export function moveRange(data: MoveRangeData): Action {
   return {type: MOVE_RANGE, data}
+}
+
+export function setNames(names: NamedRange[]): Action {
+  return {type: SET_NAMES, data: names}
+}
+
+export function setComment(data: SetCommentData): Action {
+  return {type: SET_COMMENT, data}
+}
+
+export function setValidation(data: SetValidationData): Action {
+  return {type: SET_VALIDATION, data}
+}
+
+export function addCondFormat(range: CellRange, rule: CFRule): Action {
+  return {type: ADD_COND_FORMAT, data: {range, rule}}
+}
+
+export function clearCondFormats(range: CellRange | null): Action {
+  return {type: CLEAR_COND_FORMATS, data: {range}}
+}
+
+export function setAutoFilter(range: CellRange | null): Action {
+  return {type: SET_AUTOFILTER, data: range}
+}
+
+export function applyFilter(data: ApplyFilterData): Action {
+  return {type: APPLY_FILTER, data}
+}
+
+export function hideLines(data: HideLinesData): Action {
+  return {type: HIDE_LINES, data}
 }

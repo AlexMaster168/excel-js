@@ -190,3 +190,64 @@ describe('csv', () => {
     expect(res.sheets[0].dataState['0:0']).toBe("'=1+1")
   })
 })
+
+describe('xlsx: функции Excel туда и обратно', () => {
+  it('имена, примечания, проверка, правила, фильтр, скрытые, разлив, графики', async () => {
+    const s = sheetWith({
+      '0:0': 'Город', '0:1': 'Сумма',
+      '1:0': 'Киев', '1:1': '10',
+      '2:0': 'Львов', '2:1': '50',
+      '3:0': 'Киев', '3:1': '30',
+      '0:3': '=SEQUENCE(3)', '0:4': '=SUM(D1#)', '0:5': '=SUM(Суммы)*Ставка', '0:6': '=SORT(B2:B4;1;-1)'
+    }, 'Продажи')
+    s.comments = {'1:0': 'Столица'}
+    s.validations = [
+      {id: 'a', range: {r1: 1, c1: 2, r2: 5, c2: 2}, type: 'list', formula1: 'да,нет', prompt: 'да или нет'},
+      {id: 'b', range: {r1: 1, c1: 7, r2: 5, c2: 7}, type: 'whole', operator: 'between', formula1: '1', formula2: '=$B$3', errorStyle: 'warning', error: 'мимо'}
+    ]
+    s.condFormats = [
+      {id: 'x', range: {r1: 1, c1: 1, r2: 3, c2: 1}, rule: {type: 'cellIs', operator: 'greaterThan', formula1: '20', style: {backgroundColor: '#FFC7CE', color: '#9C0006'}}},
+      {id: 'y', range: {r1: 1, c1: 1, r2: 3, c2: 1}, rule: {type: 'dataBar', color: '#638EC6'}},
+      {id: 'z', range: {r1: 1, c1: 0, r2: 3, c2: 0}, rule: {type: 'duplicateValues', style: {fontWeight: 'bold'}}},
+      {id: 'w', range: {r1: 1, c1: 1, r2: 3, c2: 1}, rule: {type: 'colorScale', colors: ['#F8696B', '#FFEB84', '#63BE7B']}}
+    ]
+    s.autoFilter = {range: {r1: 0, c1: 0, r2: 3, c2: 1}, columns: {0: {values: ['Киев']}}}
+    s.hiddenRows = {2: true}
+    s.hiddenCols = {8: true}
+    s.charts = [{id: 'c1', type: 'bar', title: 'Выручка', range: {r1: 0, c1: 0, r2: 3, c2: 1}, x: 500, y: 200}]
+    const state = {...doc(s), names: [{name: 'Суммы', ref: 'Продажи!$B$2:$B$4'}, {name: 'Ставка', ref: '2'}]}
+    const res = await roundtrip(state)
+    const t = res.sheets[0]
+    expect(res.names).toEqual([{name: 'Суммы', ref: 'Продажи!$B$2:$B$4'}, {name: 'Ставка', ref: '2'}])
+    expect(t.dataState['0:5']).toBe('=SUM(Суммы)*Ставка')
+    expect(t.dataState['0:3']).toBe('=SEQUENCE(3)')
+    expect(t.dataState['1:3']).toBeUndefined() // кэш разлива не становится данными
+    expect(t.dataState['0:4']).toBe('=SUM(D1#)')
+    expect(t.dataState['0:6']).toBe('=SORT(B2:B4,1,-1)')
+    expect(t.comments).toEqual({'1:0': 'Столица'})
+    expect(t.validations!.map(v => [v.type, v.range, v.formula1, v.formula2 ?? null])).toEqual([
+      ['list', {r1: 1, c1: 2, r2: 5, c2: 2}, 'да,нет', null],
+      ['whole', {r1: 1, c1: 7, r2: 5, c2: 7}, '1', '=$B$3']
+    ])
+    expect(t.validations![0].prompt).toBe('да или нет')
+    expect(t.validations![1].errorStyle).toBe('warning')
+    expect(t.condFormats!.map(c => c.rule.type)).toEqual(['cellIs', 'dataBar', 'expression', 'colorScale'])
+    expect(t.condFormats![0].rule).toEqual({type: 'cellIs', operator: 'greaterThan', formula1: '20', style: {backgroundColor: '#FFC7CE', color: '#9C0006'}})
+    expect(t.autoFilter).toEqual({range: {r1: 0, c1: 0, r2: 3, c2: 1}, columns: {0: {values: ['Киев']}}})
+    expect(t.hiddenRows).toEqual({2: true})
+    expect(t.hiddenCols).toEqual({8: true})
+    expect(t.charts.map(c => [c.type, c.title, c.range])).toEqual([['bar', 'Выручка', {r1: 0, c1: 0, r2: 3, c2: 1}]])
+    expect(Math.abs(t.charts[0].x! - 500)).toBeLessThan(3)
+    // значения после импорта считаются нашим движком
+    const d = new SheetDisplay(res.sheets, undefined, res.names)
+    expect([d.cell(0, 1, 3).text, d.cell(0, 0, 4).text, d.cell(0, 0, 5).text, d.cell(0, 1, 6).text]).toEqual(['2', '6', '180', '30'])
+  })
+
+  it('формулы с A1# и @ пишутся в файловом виде', () => {
+    expect(toExcelFormula('SUM(D1#)+Лист2!A1#')).toBe('SUM(_xlfn.ANCHORARRAY(D1))+_xlfn.ANCHORARRAY(Лист2!A1)')
+    expect(toExcelFormula('@A1:A5')).toBe('A1:A5')
+    expect(toExcelFormula('@(A1:A3*2)')).toBe('A1:A3*2')
+    expect(toExcelFormula('SUM(@A1:A3)')).toBe('SUM(_xlfn.SINGLE(A1:A3))')
+    expect(toExcelFormula('FILTER(A1:A3;A1:A3>1)')).toBe('_xlfn._xlws.FILTER(A1:A3,A1:A3>1)')
+  })
+})

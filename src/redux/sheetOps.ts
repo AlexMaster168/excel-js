@@ -3,7 +3,7 @@
 // графики). Вынесено отдельно, чтобы покрыть тестами без UI и стора.
 
 import {shiftFormula} from '@core/formula/refShift'
-import type {CellRange, CellStyles, ClipCell, SheetState} from '@/redux/types'
+import type {CFRule, CellRange, CellStyles, ClipCell, DataValidation, SheetState} from '@/redux/types'
 
 type Axis = 'row' | 'col'
 
@@ -105,13 +105,79 @@ function shiftFormulas(
     data: Record<string, string>,
     axis: Axis,
     kind: 'insert' | 'delete',
-    index: number
+    index: number,
+    sheetName: string
 ): Record<string, string> {
   const next: Record<string, string> = {}
+  const scope = {own: true, sheet: sheetName}
   for (const id of Object.keys(data)) {
-    next[id] = shiftFormula(data[id], axis, kind, index)
+    const raw = data[id]
+    next[id] = raw.charCodeAt(0) === 61 ? shiftFormula(raw, axis, kind, index, scope) : raw
   }
   return next
+}
+
+type ShiftText = (text: string) => string
+
+/** Формулы внутри правил проверки и условного форматирования тоже едут. */
+function shiftRuleFormulas(rule: CFRule, f: ShiftText): CFRule {
+  if (rule.type === 'cellIs') {
+    return {...rule, formula1: f(rule.formula1), formula2: rule.formula2 === undefined ? undefined : f(rule.formula2)}
+  }
+  if (rule.type === 'expression') return {...rule, formula: f(rule.formula)}
+  return rule
+}
+
+/** Сдвиг объектов с диапазоном (проверка данных, правила, фильтр) при вставке/удалении. */
+function shiftExtras(
+    sheet: SheetState,
+    axis: Axis,
+    moveRange: (r: CellRange) => CellRange | null,
+    shift: (i: number) => number | null,
+    f: ShiftText
+): Partial<SheetState> {
+  const out: Partial<SheetState> = {}
+  if (sheet.comments) out.comments = shiftCellMap(sheet.comments, axis, shift)
+  if (sheet.validations) {
+    out.validations = sheet.validations.flatMap((v): DataValidation[] => {
+      const range = moveRange(v.range)
+      if (!range) return []
+      return [{...v, range, formula1: f(v.formula1), formula2: v.formula2 === undefined ? undefined : f(v.formula2)}]
+    })
+  }
+  if (sheet.condFormats) {
+    out.condFormats = sheet.condFormats.flatMap(cf => {
+      const range = moveRange(cf.range)
+      return range ? [{...cf, range, rule: shiftRuleFormulas(cf.rule, f)}] : []
+    })
+  }
+  if (sheet.autoFilter) {
+    const range = moveRange(sheet.autoFilter.range)
+    out.autoFilter = range
+      ? {
+          range,
+          columns: axis === 'col'
+            ? shiftIndexMap(sheet.autoFilter.columns, shift)
+            : sheet.autoFilter.columns
+        }
+      : undefined
+  }
+  if (axis === 'row' && sheet.hiddenRows) out.hiddenRows = shiftIndexMap(sheet.hiddenRows, shift)
+  if (axis === 'col' && sheet.hiddenCols) out.hiddenCols = shiftIndexMap(sheet.hiddenCols, shift)
+  return out
+}
+
+/** Части прямоугольника a, не покрытые b (до 4 прямоугольников). */
+export function subtractRange(a: CellRange, b: CellRange): CellRange[] {
+  if (!intersects(a, b)) return [a]
+  const out: CellRange[] = []
+  if (a.r1 < b.r1) out.push({r1: a.r1, c1: a.c1, r2: b.r1 - 1, c2: a.c2})
+  if (a.r2 > b.r2) out.push({r1: b.r2 + 1, c1: a.c1, r2: a.r2, c2: a.c2})
+  const top = Math.max(a.r1, b.r1)
+  const bottom = Math.min(a.r2, b.r2)
+  if (a.c1 < b.c1) out.push({r1: top, c1: a.c1, r2: bottom, c2: b.c1 - 1})
+  if (a.c2 > b.c2) out.push({r1: top, c1: b.c2 + 1, r2: bottom, c2: a.c2})
+  return out
 }
 
 function isSingleCell(r: CellRange): boolean {
@@ -190,9 +256,13 @@ export function deleteAxis(
   const titleField = axis === 'row' ? 'rowTitles' : 'colTitles'
   const countField = axis === 'row' ? 'rowsCount' : 'colsCount'
 
+  const f: ShiftText = text => text.startsWith('=')
+    ? shiftFormula(text, axis, 'delete', index, {own: true, sheet: sheet.name})
+    : text
   return {
     ...sheet,
-    dataState: shiftFormulas(shiftCellMap(sheet.dataState, axis, shift), axis, 'delete', index),
+    ...shiftExtras(sheet, axis, r => rangeAfterDelete(r, axis, index), shift, f),
+    dataState: shiftFormulas(shiftCellMap(sheet.dataState, axis, shift), axis, 'delete', index, sheet.name),
     stylesState: shiftCellMap(sheet.stylesState, axis, shift),
     [idxField]: shiftIndexMap(sheet[idxField], shift),
     [titleField]: shiftIndexMap(sheet[titleField], shift),
@@ -226,9 +296,13 @@ export function insertAxis(
   const titleField = axis === 'row' ? 'rowTitles' : 'colTitles'
   const countField = axis === 'row' ? 'rowsCount' : 'colsCount'
 
+  const f: ShiftText = text => text.startsWith('=')
+    ? shiftFormula(text, axis, 'insert', index, {own: true, sheet: sheet.name})
+    : text
   return {
     ...sheet,
-    dataState: shiftFormulas(shiftCellMap(sheet.dataState, axis, shift), axis, 'insert', index),
+    ...shiftExtras(sheet, axis, r => rangeAfterInsert(r, axis, index), shift, f),
+    dataState: shiftFormulas(shiftCellMap(sheet.dataState, axis, shift), axis, 'insert', index, sheet.name),
     stylesState: shiftCellMap(sheet.stylesState, axis, shift),
     [idxField]: shiftIndexMap(sheet[idxField], shift),
     [titleField]: shiftIndexMap(sheet[titleField], shift),
@@ -275,13 +349,16 @@ export function moveRange(
   }
   const dataState = {...sheet.dataState}
   const stylesState = {...sheet.stylesState}
+  const comments = sheet.comments ? {...sheet.comments} : undefined
+  const notes = grabbed.map(g => comments?.[`${g.r}:${g.c}`])
   // сначала очищаем старые позиции (важно при пересечении старого и нового)
   for (const g of grabbed) {
     delete dataState[`${g.r}:${g.c}`]
     delete stylesState[`${g.r}:${g.c}`]
+    if (comments) delete comments[`${g.r}:${g.c}`]
   }
   // затем кладём на новые
-  for (const g of grabbed) {
+  grabbed.forEach((g, i) => {
     const key = `${g.r + dRow}:${g.c + dCol}`
     if (g.data !== undefined) {
       dataState[key] = g.data
@@ -289,7 +366,8 @@ export function moveRange(
     if (g.style !== undefined) {
       stylesState[key] = g.style
     }
-  }
+    if (comments && notes[i] !== undefined) comments[key] = notes[i]!
+  })
   // объединения внутри диапазона едут вместе с ним; на месте назначения старые затираются
   const target: CellRange = {
     r1: range.r1 + dRow, c1: range.c1 + dCol, r2: range.r2 + dRow, c2: range.c2 + dCol
@@ -305,6 +383,7 @@ export function moveRange(
     ...sheet,
     dataState,
     stylesState,
+    ...(comments ? {comments} : {}),
     merges,
     rowsCount: Math.max(sheet.rowsCount, range.r2 + dRow + 1),
     colsCount: Math.max(sheet.colsCount, range.c2 + dCol + 1)

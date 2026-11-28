@@ -121,7 +121,7 @@ export function applyBorders(
   return {...sheet, stylesState}
 }
 
-export type ClearMode = 'contents' | 'formats' | 'all'
+export type ClearMode = 'contents' | 'formats' | 'all' | 'comments'
 
 /** Очищает содержимое и/или форматы диапазона. */
 export function clearRange(sheet: SheetState, range: CellRange, what: ClearMode): SheetState {
@@ -129,16 +129,20 @@ export function clearRange(sheet: SheetState, range: CellRange, what: ClearMode)
     const {row, col} = parseId(id)
     return row >= range.r1 && row <= range.r2 && col >= range.c1 && col <= range.c2
   }
-  let {dataState, stylesState} = sheet
-  if (what !== 'formats') {
+  let {dataState, stylesState, comments} = sheet
+  if (what === 'contents' || what === 'all') {
     dataState = {...dataState}
     for (const id of Object.keys(dataState)) if (inRange(id)) delete dataState[id]
   }
-  if (what !== 'contents') {
+  if (what === 'formats' || what === 'all') {
     stylesState = {...stylesState}
     for (const id of Object.keys(stylesState)) if (inRange(id)) delete stylesState[id]
   }
-  return {...sheet, dataState, stylesState}
+  if ((what === 'comments' || what === 'all') && comments) {
+    comments = {...comments}
+    for (const id of Object.keys(comments)) if (inRange(id)) delete comments[id]
+  }
+  return {...sheet, dataState, stylesState, ...(comments ? {comments} : {})}
 }
 
 // ---------------- автозаполнение ----------------
@@ -259,12 +263,14 @@ export function sortRange(
     range: CellRange,
     col: number,
     asc: boolean,
-    header: boolean
+    header: boolean,
+    order?: number[]
 ): SheetState {
   const start = header ? range.r1 + 1 : range.r1
   if (start >= range.r2) return sheet
   const rows: number[] = []
   for (let r = start; r <= range.r2; r++) rows.push(r)
+  if (order && order.length === rows.length) return reorderRows(sheet, range, start, order)
   const keys = new Map(rows.map(r => {
     const raw = sheet.dataState[`${r}:${col}`]
     return [r, raw === undefined || raw === '' ? null : rawToValue(raw)] as const
@@ -284,9 +290,22 @@ export function sortRange(
     }
     return (asc ? cmp : -cmp) || a - b
   })
+  return reorderRows(sheet, range, start, sorted)
+}
+
+/** Переставляет строки диапазона: на место start+i встаёт строка order[i]. */
+function reorderRows(sheet: SheetState, range: CellRange, start: number, order: number[]): SheetState {
   const cells: CellPatch = {}
   const styles: StylePatch = {}
-  sorted.forEach((srcRow, i) => {
+  const comments = sheet.comments ? {...sheet.comments} : undefined
+  const notes = comments
+    ? order.map(src => {
+        const line: Array<string | undefined> = []
+        for (let c = range.c1; c <= range.c2; c++) line.push(comments[`${src}:${c}`])
+        return line
+      })
+    : []
+  order.forEach((srcRow, i) => {
     const dstRow = start + i
     for (let c = range.c1; c <= range.c2; c++) {
       const raw = sheet.dataState[`${srcRow}:${c}`]
@@ -294,7 +313,17 @@ export function sortRange(
       styles[`${dstRow}:${c}`] = sheet.stylesState[`${srcRow}:${c}`] ?? null
     }
   })
-  return setCells(sheet, cells, styles)
+  if (comments) {
+    order.forEach((_, i) => {
+      notes[i].forEach((text, j) => {
+        const key = `${start + i}:${range.c1 + j}`
+        if (text === undefined) delete comments[key]
+        else comments[key] = text
+      })
+    })
+  }
+  const next = setCells(sheet, cells, styles)
+  return comments ? {...next, comments} : next
 }
 
 /** Похоже ли, что у диапазона есть строка заголовков (для сортировки). */

@@ -294,3 +294,18 @@
   font-size: 12px;
   box-shadow: 0 2px 8px rgba(0, 0, 0, .12);
 }
+
+.fn-assist__item.is-name .fn-assist__name {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #1a5fb4;
+
+  .material-icons {
+    font-size: 14px;
+  }
+}
+
+.excel__formula .ghost {
+  color: #9a9a9a;
+}

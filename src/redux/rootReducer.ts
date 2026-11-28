@@ -34,11 +34,20 @@ import {
   SORT_RANGE,
   SET_FREEZE,
   TOGGLE_GRID,
-  MOVE_RANGE
+  MOVE_RANGE,
+  SET_NAMES,
+  SET_COMMENT,
+  SET_VALIDATION,
+  ADD_COND_FORMAT,
+  CLEAR_COND_FORMATS,
+  SET_AUTOFILTER,
+  APPLY_FILTER,
+  HIDE_LINES
 } from '@/redux/types'
-import type {Action, AppState, SheetState} from '@/redux/types'
+import type {Action, AppState, CellRange, NamedRange, SheetState} from '@/redux/types'
 import {emptySheet} from '@/redux/initialState'
-import {deleteAxis, insertAxis, mergeRange, moveRange, pasteRange, unmergeRange} from '@/redux/sheetOps'
+import {deleteAxis, insertAxis, mergeRange, moveRange, pasteRange, subtractRange, unmergeRange} from '@/redux/sheetOps'
+import {dropSheetInFormula, renameSheetInFormula, shiftFormula} from '@core/formula/refShift'
 import {genId} from '@/redux/actions'
 import {clone} from '@core/utils'
 import {applyBorders, autofill, clearRange, patchStyles, setCells, sortRange} from '@/redux/rangeOps'
@@ -67,6 +76,65 @@ function setOrDelete(
     next[index] = t
   }
   return next
+}
+
+/** Применяет f ко всем формулам книги (кроме листа skip) и к именованным диапазонам. */
+function rewriteBook(
+    state: AppState,
+    f: (raw: string) => string,
+    skip = -1
+): AppState {
+  const sheets = state.sheets.map((s, i) => {
+    if (i === skip) return s
+    let changed = false
+    const dataState: Record<string, string> = {}
+    for (const id of Object.keys(s.dataState)) {
+      const raw = s.dataState[id]
+      const next = raw.charCodeAt(0) === 61 ? f(raw) : raw
+      if (next !== raw) changed = true
+      dataState[id] = next
+    }
+    return changed ? {...s, dataState} : s
+  })
+  const names = state.names?.map(n => {
+    const next = f('=' + n.ref).slice(1)
+    return next === n.ref ? n : {...n, ref: next}
+  })
+  return {...state, sheets, ...(names ? {names} : {})}
+}
+
+/** Вставка/удаление линий: ссылки с других листов и из имён на этот лист тоже едут. */
+function shiftBook(state: AppState, axis: 'row' | 'col', kind: 'insert' | 'delete', index: number, count: number): AppState {
+  const name = state.sheets[state.activeSheet].name
+  return rewriteBook(state, raw => shiftFormula(raw, axis, kind, index, {own: false, sheet: name}, count), state.activeSheet)
+}
+
+/** Убирает из списка объектов с диапазоном пересечение с range (объекты режутся). */
+function cutRanges<T extends {range: CellRange; id: string}>(list: T[], range: CellRange): T[] {
+  const out: T[] = []
+  for (const item of list) {
+    const parts = subtractRange(item.range, range)
+    parts.forEach((part, i) => out.push({...item, range: part, id: i ? genId('x') : item.id}))
+  }
+  return out
+}
+
+const NAME_RE = /^[A-Za-zА-Яа-яЁёІіЇїЄєҐґ_\\][\wА-Яа-яЁёІіЇїЄєҐґ.]*$/
+
+/** Имя допустимо: буквы/цифры/_/., не похоже на ссылку A1 и не TRUE/FALSE. */
+export function isValidName(name: string): boolean {
+  return NAME_RE.test(name) && !/^[A-Za-z]{1,3}\d+$/.test(name) &&
+    !/^(R\d*C\d*|TRUE|FALSE)$/i.test(name) && name.length <= 255
+}
+
+function cleanNames(names: NamedRange[]): NamedRange[] {
+  const seen = new Set<string>()
+  return names.filter(n => {
+    const key = n.name.toUpperCase()
+    if (!isValidName(n.name) || !n.ref.trim() || seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
 }
 
 export function rootReducer(state: AppState, action: Action): AppState {
@@ -110,22 +178,28 @@ export function rootReducer(state: AppState, action: Action): AppState {
         [field]: s[field] + action.data.count
       }))
     }
-    case TABLE_DELETE:
-      return updateActiveSheet(state, s => {
-        let next = s
-        for (let i = 0; i < (action.data.count || 1); i++) {
-          next = deleteAxis(next, action.data.axis, action.data.index)
+    case TABLE_DELETE: {
+      const count = action.data.count || 1
+      const next = updateActiveSheet(state, s => {
+        let sh = s
+        for (let i = 0; i < count; i++) {
+          sh = deleteAxis(sh, action.data.axis, action.data.index)
         }
-        return next
+        return sh
       })
-    case TABLE_INSERT:
-      return updateActiveSheet(state, s => {
-        let next = s
-        for (let i = 0; i < (action.data.count || 1); i++) {
-          next = insertAxis(next, action.data.axis, action.data.index)
+      return shiftBook(next, action.data.axis, 'delete', action.data.index, count)
+    }
+    case TABLE_INSERT: {
+      const count = action.data.count || 1
+      const next = updateActiveSheet(state, s => {
+        let sh = s
+        for (let i = 0; i < count; i++) {
+          sh = insertAxis(sh, action.data.axis, action.data.index)
         }
-        return next
+        return sh
       })
+      return shiftBook(next, action.data.axis, 'insert', action.data.index, count)
+    }
     case SET_ACTIVE_SHEET: {
       const idx = action.data
       if (idx < 0 || idx >= state.sheets.length) {
@@ -150,14 +224,17 @@ export function rootReducer(state: AppState, action: Action): AppState {
     }
     case RENAME_SHEET: {
       const name = action.data.name.trim()
-      if (!name) {
+      const old = state.sheets[action.data.index]?.name
+      if (!name || old === undefined || name === old) {
         return state
       }
-      return {
+      const renamed = {
         ...state,
         sheets: state.sheets.map((s, i) =>
           i === action.data.index ? {...s, name} : s)
       }
+      // ссылки Старое!A1 во всех формулах и именах -> Новое!A1
+      return rewriteBook(renamed, raw => renameSheetInFormula(raw, old, name))
     }
     case DELETE_SHEET: {
       // последний лист не удаляем — документ не может быть пустым
@@ -165,9 +242,11 @@ export function rootReducer(state: AppState, action: Action): AppState {
         return state
       }
       const idx = action.data
+      const gone = state.sheets[idx]?.name
       const sheets = state.sheets.filter((_, i) => i !== idx)
       const activeSheet = Math.min(state.activeSheet, sheets.length - 1)
-      return {...state, sheets, activeSheet}
+      const next = {...state, sheets, activeSheet}
+      return gone === undefined ? next : rewriteBook(next, raw => dropSheetInFormula(raw, gone))
     }
     case DUPLICATE_SHEET: {
       const idx = action.data
@@ -191,6 +270,7 @@ export function rootReducer(state: AppState, action: Action): AppState {
         ...state,
         title: action.data.title,
         sheets: action.data.sheets.length ? action.data.sheets : [emptySheet()],
+        names: action.data.names ? cleanNames(action.data.names) : undefined,
         activeSheet: 0
       }
     case SET_COL_TITLE:
@@ -276,14 +356,23 @@ export function rootReducer(state: AppState, action: Action): AppState {
         applyBorders(s, action.data.range, action.data.mode, action.data.color))
     case CLEAR_RANGE:
       return updateActiveSheet(state, s => {
-        const next = clearRange(s, action.data.range, action.data.what)
-        return action.data.what === 'contents' ? next : unmergeRange(next, action.data.range)
+        const {range, what} = action.data
+        let next = clearRange(s, range, what)
+        if (what === 'formats' || what === 'all') {
+          next = unmergeRange(next, range)
+          // «Очистить форматы» снимает и условное форматирование диапазона
+          if (next.condFormats?.length) next = {...next, condFormats: cutRanges(next.condFormats, range)}
+        }
+        if (what === 'all' && next.validations?.length) {
+          next = {...next, validations: cutRanges(next.validations, range)}
+        }
+        return next
       })
     case AUTOFILL:
       return updateActiveSheet(state, s => autofill(s, action.data.source, action.data.target))
     case SORT_RANGE:
       return updateActiveSheet(state, s => sortRange(
-          s, action.data.range, action.data.col, action.data.asc, action.data.header))
+          s, action.data.range, action.data.col, action.data.asc, action.data.header, action.data.order))
     case SET_FREEZE:
       return updateActiveSheet(state, s => ({
         ...s,
@@ -294,6 +383,69 @@ export function rootReducer(state: AppState, action: Action): AppState {
     case MOVE_RANGE:
       return updateActiveSheet(state, s =>
         moveRange(s, action.data.range, action.data.dRow, action.data.dCol))
+    case SET_NAMES:
+      return {...state, names: cleanNames(action.data)}
+    case SET_COMMENT:
+      return updateActiveSheet(state, s => {
+        const comments = {...(s.comments || {})}
+        const text = action.data.text
+        if (text === null || text.trim() === '') delete comments[action.data.id]
+        else comments[action.data.id] = text
+        return {...s, comments}
+      })
+    case SET_VALIDATION:
+      return updateActiveSheet(state, s => {
+        const {range, rule} = action.data
+        const kept = cutRanges(s.validations || [], range)
+        return {...s, validations: rule ? [...kept, {...rule, id: genId('dv'), range}] : kept}
+      })
+    case ADD_COND_FORMAT:
+      return updateActiveSheet(state, s => ({
+        ...s,
+        // новое правило — с наивысшим приоритетом, как в Excel
+        condFormats: [{id: genId('cf'), range: action.data.range, rule: action.data.rule}, ...(s.condFormats || [])]
+      }))
+    case CLEAR_COND_FORMATS:
+      return updateActiveSheet(state, s => ({
+        ...s,
+        condFormats: action.data.range ? cutRanges(s.condFormats || [], action.data.range) : []
+      }))
+    case SET_AUTOFILTER:
+      return updateActiveSheet(state, s => {
+        // снятие/смена фильтра показывает строки, скрытые прежним фильтром
+        let hiddenRows = s.hiddenRows
+        if (s.autoFilter && hiddenRows) {
+          hiddenRows = {...hiddenRows}
+          for (let r = s.autoFilter.range.r1 + 1; r <= s.autoFilter.range.r2; r++) delete hiddenRows[r]
+        }
+        return {
+          ...s,
+          hiddenRows,
+          autoFilter: action.data ? {range: {...action.data}, columns: {}} : undefined
+        }
+      })
+    case APPLY_FILTER:
+      return updateActiveSheet(state, s => {
+        if (!s.autoFilter) return s
+        const {r1, r2} = s.autoFilter.range
+        const hiddenRows = {...(s.hiddenRows || {})}
+        for (let r = r1 + 1; r <= r2; r++) delete hiddenRows[r]
+        for (const r of action.data.hidden) if (r > r1 && r <= r2) hiddenRows[r] = true
+        return {...s, hiddenRows, autoFilter: {...s.autoFilter, columns: action.data.columns}}
+      })
+    case HIDE_LINES:
+      return updateActiveSheet(state, s => {
+        const field = action.data.axis === 'row' ? 'hiddenRows' : 'hiddenCols'
+        const map = {...(s[field] || {})}
+        const count = action.data.axis === 'row' ? s.rowsCount : s.colsCount
+        for (let i = action.data.from; i <= action.data.to; i++) {
+          if (action.data.hidden) map[i] = true
+          else delete map[i]
+        }
+        // нельзя скрыть всё
+        if (Object.keys(map).length >= count) return s
+        return {...s, [field]: map}
+      })
     default:
       return state
   }

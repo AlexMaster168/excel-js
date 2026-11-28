@@ -171,5 +171,16 @@ export const FN_DOCS: Record<string, [string, string, string]> = {
   PV: ['Приведённая стоимость', 'Теперішня вартість', 'Present value'],
   NPER: ['Число периодов', 'Кількість періодів', 'Number of periods'],
   NPV: ['Чистая приведённая стоимость', 'Чиста теперішня вартість', 'Net present value'],
-  IRR: ['Внутренняя норма доходности', 'Внутрішня норма дохідності', 'Internal rate of return']
+  IRR: ['Внутренняя норма доходности', 'Внутрішня норма дохідності', 'Internal rate of return'],
+  RANDARRAY: ['Массив случайных чисел', 'Масив випадкових чисел', 'Array of random numbers'],
+  SORTBY: ['Сортировка по другому диапазону', 'Сортування за іншим діапазоном', 'Sorts by values in another range'],
+  VSTACK: ['Склеивает массивы по вертикали', 'Склеює масиви по вертикалі', 'Stacks arrays vertically'],
+  HSTACK: ['Склеивает массивы по горизонтали', 'Склеює масиви по горизонталі', 'Stacks arrays horizontally'],
+  TOCOL: ['Массив в один столбец', 'Масив в один стовпець', 'Turns an array into a single column'],
+  TOROW: ['Массив в одну строку', 'Масив в один рядок', 'Turns an array into a single row'],
+  TAKE: ['Первые или последние строки/столбцы', 'Перші або останні рядки/стовпці', 'Returns rows or columns from the start or end'],
+  DROP: ['Отбрасывает строки/столбцы с начала или конца', 'Відкидає рядки/стовпці з початку або кінця', 'Drops rows or columns from the start or end'],
+  CHOOSECOLS: ['Выбранные столбцы массива', 'Вибрані стовпці масиву', 'Returns chosen columns of an array'],
+  CHOOSEROWS: ['Выбранные строки массива', 'Вибрані рядки масиву', 'Returns chosen rows of an array'],
+  TEXTSPLIT: ['Делит текст по разделителям в массив', 'Ділить текст за роздільниками в масив', 'Splits text into an array by delimiters']
 }

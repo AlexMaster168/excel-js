@@ -17,6 +17,10 @@ export type Node =
   | {k: 'call'; name: string; args: Node[]}
   | {k: 'name'; name: string}
   | {k: 'array'; rows: Node[][]}
+  /** A1# — весь разлитый массив формулы из A1. */
+  | {k: 'spill'; sheet?: string; row: number; col: number}
+  /** @x — неявное пересечение (одно значение вместо массива). */
+  | {k: 'ii'; a: Node}
 
 type TokenType =
   | 'NUMBER' | 'STRING' | 'REF' | 'NAME' | 'OP' | 'ERROR'
@@ -113,8 +117,20 @@ function tokenize(input: string): Token[] {
       i = j + 1
       continue
     }
+    if (ch === '#' && tokens[tokens.length - 1]?.type === 'REF' &&
+      !/^#(NULL!|DIV\/0!|VALUE!|REF!|NAME\?|NUM!|N\/A|CIRC!|ERROR!|SPILL!|CALC!)/i.test(rest)) {
+      // A1# — ссылка на разлитый массив
+      tokens.push({type: 'OP', value: '#'})
+      i++
+      continue
+    }
+    if (ch === '@') {
+      tokens.push({type: 'OP', value: '@'})
+      i++
+      continue
+    }
     if (ch === '#') {
-      const em = /^#(NULL!|DIV\/0!|VALUE!|REF!|NAME\?|NUM!|N\/A|CIRC!|ERROR!)/i.exec(rest)
+      const em = /^#(NULL!|DIV\/0!|VALUE!|REF!|NAME\?|NUM!|N\/A|CIRC!|ERROR!|SPILL!|CALC!)/i.exec(rest)
       if (!em) {
         throw new FormulaError('ERROR', 'Bad error literal')
       }
@@ -275,11 +291,20 @@ class Parser {
       const op = this.tokens[this.pos++].value as '-' | '+'
       return {k: 'un', op, a: this.unary()}
     }
+    if (this.isOp('@')) {
+      this.pos++
+      return {k: 'ii', a: this.unary()}
+    }
     return this.postfix()
   }
 
   private postfix(): Node {
     let a = this.rangeOp()
+    if (this.isOp('#')) {
+      this.pos++
+      if (a.k !== 'ref') throw new FormulaError('REF', 'Bad spill reference')
+      a = {k: 'spill', sheet: a.sheet, row: a.row, col: a.col}
+    }
     while (this.isOp('%')) {
       this.pos++
       a = {k: 'pct', a}
@@ -367,7 +392,7 @@ class Parser {
 
   private call(): Node {
     // имена вида _xlfn.XLOOKUP / _xlws.SORT приходят из файлов Excel
-    const name = this.tokens[this.pos].value.toUpperCase().replace(/^_XL(FN|WS)\./, '').replace(/^_XLFN\./, '')
+    const name = this.tokens[this.pos].value.toUpperCase().replace(/^(_XL(FN|WS)\.)+/, '')
     this.pos += 2
     const args: Node[] = []
     if (this.peek()?.type !== 'RPAREN') {
@@ -390,6 +415,12 @@ class Parser {
       throw new FormulaError('ERROR', 'Expected )')
     }
     this.pos++
+    if (name === 'ANCHORARRAY' && args.length === 1 && args[0].k === 'ref') {
+      return {k: 'spill', sheet: args[0].sheet, row: args[0].row, col: args[0].col}
+    }
+    if (name === 'SINGLE' && args.length === 1) {
+      return {k: 'ii', a: args[0]}
+    }
     return {k: 'call', name, args}
   }
 }

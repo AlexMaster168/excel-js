@@ -6,7 +6,8 @@ import {presetFormat} from '@core/format/numfmt'
 import {t} from '@/i18n'
 
 export function demoDocument() {
-  const money = presetFormat('currency')
+  // демо всегда в гривнах, на любом языке интерфейса
+  const money = presetFormat('currency', '₴')
   const sales = emptySheet(t('demo.sheetSales'))
   const d = sales.dataState
   const s = sales.stylesState
@@ -53,6 +54,18 @@ export function demoDocument() {
   sales.freeze = {rows: 2, cols: 0}
   // график строится по столбцам A и E: подпись + число
   sales.charts[0].range = {r1: 2, c1: 0, r2: 7, c2: 4}
+  // условное форматирование, примечание, проверка данных, автофильтр
+  sales.condFormats = [
+    {id: 'demo-cf1', range: {r1: 2, c1: 3, r2: 7, c2: 3}, rule: {type: 'cellIs', operator: 'greaterThan', formula1: '30', style: {backgroundColor: '#C6EFCE', color: '#006100'}}},
+    {id: 'demo-cf2', range: {r1: 2, c1: 4, r2: 7, c2: 4}, rule: {type: 'dataBar', color: '#638EC6'}},
+    {id: 'demo-cf3', range: {r1: 2, c1: 6, r2: 7, c2: 6}, rule: {type: 'colorScale', colors: ['#FFFFFF', '#63BE7B']}}
+  ]
+  sales.comments = {'2:0': t('demo.note')}
+  sales.validations = [{
+    id: 'demo-dv', range: {r1: 2, c1: 1, r2: 7, c2: 1}, type: 'list',
+    formula1: [t('demo.c1'), t('demo.c2'), t('demo.c3')].join(','), prompt: t('demo.dvPrompt')
+  }]
+  sales.autoFilter = {range: {r1: 1, c1: 0, r2: 7, c2: 6}, columns: {}}
 
   const sum = emptySheet(t('demo.sheetSummary'))
   const q = `'${sales.name.replace(/'/g, "''")}'`
@@ -85,13 +98,18 @@ export function demoDocument() {
   ss['10:1'] = {numFmt: 'dd.mm.yyyy'}
   sd['11:0'] = t('demo.check')
   sd['11:1'] = `=IF(${q}!E9>100000,"${t('demo.planOk')}","${t('demo.planNo')}")`
-  sum.colState = {0: 220, 1: 150, 2: 90}
+  sd['12:0'] = t('demo.named')
+  sd['12:1'] = `=SUM(${t('demo.nameRevenue')})`
+  ss['12:1'] = {numFmt: money}
+  sd['13:0'] = t('demo.spill')
+  sd['13:1'] = `=SORT(UNIQUE(${q}!B3:B8))`
+  sum.colState = {0: 300, 1: 150, 2: 90}
   for (let r = 2; r <= 4; r++) {
     for (let c = 0; c <= 2; c++) {
       ss[`${r}:${c}`] = {...ss[`${r}:${c}`], border: {bottom: {style: 'thin', color: '#BDD7EE'}}}
     }
   }
-  sum.charts.push({id: 'demo-pie', type: 'pie', title: t('demo.pieTitle'), range: {r1: 2, c1: 0, r2: 4, c2: 1}, x: 520, y: 30})
+  sum.charts.push({id: 'demo-pie', type: 'pie', title: t('demo.pieTitle'), range: {r1: 2, c1: 0, r2: 4, c2: 1}, x: 600, y: 30})
 
   return {
     title: t('demo.docTitle'),
@@ -99,6 +117,7 @@ export function demoDocument() {
     currentText: '',
     currentStyles: {},
     activeSheet: 0,
-    sheets: [sales, sum]
+    sheets: [sales, sum],
+    names: [{name: t('demo.nameRevenue'), ref: `${q}!$E$3:$E$8`}]
   }
 }

@@ -104,9 +104,12 @@ function homeTab() {
       ${btn('insertMenu', 'add_box', t('rb.insertCells'), {label: t('rb.insert')})}
       ${btn('deleteMenu', 'indeterminate_check_box', t('rb.deleteCells'), {label: t('rb.delete')})}
     </div>`
+  const styles = `
+    ${btn('cfMenu', 'format_color_fill', t('rb.condFormat'), {big: true, label: t('rb.condFormatShort'), cls: 'rb-cf'})}
+    ${btn('insertTable', 'grid_on', t('rb.formatAsTable'), {big: true, label: t('rb.table')})}`
   return group(t('rb.clipboard'), clipboard) + group(t('rb.fontGroup'), font) +
     group(t('rb.alignment'), align) + group(t('rb.number'), number) +
-    group(t('rb.cells'), cells) + group(t('rb.editing'), editing)
+    group(t('rb.styles'), styles) + group(t('rb.cells'), cells) + group(t('rb.editing'), editing)
 }
 
 function insertTab() {
@@ -123,8 +126,14 @@ function insertTab() {
 function dataTab() {
   return group(t('rb.sortFilter'),
       btn('sort', 'arrow_upward', t('menu.sortAsc'), {arg: true, big: true, label: 'A→Z'}) +
-      btn('sort', 'arrow_downward', t('menu.sortDesc'), {arg: false, big: true, label: 'Z→A'})) +
+      btn('sort', 'arrow_downward', t('menu.sortDesc'), {arg: false, big: true, label: 'Z→A'}) +
+      btn('filter', 'filter_alt', t('rb.filter') + ' (Ctrl+Shift+L)', {big: true, label: t('rb.filterShort'), toggle: 'filter'}) +
+      `<div class="rb-col">
+        ${btn('clearFilter', 'filter_alt_off', t('rb.clearFilter'), {label: t('rb.clearFilterShort')})}
+        ${btn('reapplyFilter', 'refresh', t('rb.reapplyFilter'), {label: t('rb.reapplyShort')})}
+      </div>`) +
     group(t('rb.dataTools'),
+        btn('validation', 'rule', t('rb.validation'), {big: true, label: t('rb.validationShort')}) +
         btn('find', 'manage_search', t('rb.replace') + ' (Ctrl+H)', {arg: true, big: true, label: t('rb.replaceShort')}) +
         btn('fill', 'south', t('rb.fillDown') + ' (Ctrl+D)', {arg: 'down', big: true, label: t('rb.fillDownShort')}) +
         btn('fill', 'east', t('rb.fillRight') + ' (Ctrl+R)', {arg: 'right', big: true, label: t('rb.fillRightShort')})) +
@@ -132,6 +141,21 @@ function dataTab() {
         btn('import', 'upload_file', t('header.open'), {big: true, label: t('rb.openShort')}) +
         btn('export', 'download', t('header.saveXlsx'), {arg: 'xlsx', big: true, label: '.xlsx'}) +
         btn('export', 'description', t('header.saveCsv'), {arg: 'csv', big: true, label: '.csv'}))
+}
+
+function formulasTab() {
+  return group(t('rb.functionLib'),
+      btn('insertFunction', 'functions', t('formula.insertFunction') + ' (Shift+F3)', {big: true, label: t('rb.function')}) +
+      btn('autosumMenu', 'summarize', t('rb.autosum') + ' (Alt+=)', {big: true, label: t('rb.autosumShort')})) +
+    group(t('rb.definedNames'),
+        btn('defineName', 'label', t('rb.defineName'), {big: true, label: t('rb.defineNameShort')}) +
+        btn('nameManager', 'list_alt', t('rb.nameManager') + ' (Ctrl+F3)', {big: true, label: t('rb.nameManagerShort')}))
+}
+
+function reviewTab() {
+  return group(t('rb.notes'),
+      btn('note', 'sticky_note_2', t('rb.newNote') + ' (Shift+F2)', {big: true, label: t('rb.newNoteShort')}) +
+      btn('deleteNote', 'speaker_notes_off', t('rb.deleteNote'), {big: true, label: t('rb.deleteNoteShort')}))
 }
 
 function viewTab() {
@@ -148,9 +172,57 @@ function viewTab() {
 const TABS = [
   ['home', 'rb.tabHome', homeTab],
   ['insert', 'rb.tabInsert', insertTab],
+  ['formulas', 'rb.tabFormulas', formulasTab],
   ['data', 'rb.tabData', dataTab],
+  ['review', 'rb.tabReview', reviewTab],
   ['view', 'rb.tabView', viewTab]
 ]
+
+const BAR_COLORS = [['blue', '#638EC6'], ['green', '#63BE7B'], ['red', '#F8696B'], ['orange', '#FFB628'], ['purple', '#B26ED0']]
+const SCALES = [
+  ['gyr', ['#63BE7B', '#FFEB84', '#F8696B']],
+  ['ryg', ['#F8696B', '#FFEB84', '#63BE7B']],
+  ['wr', ['#FFFFFF', '#F8696B']],
+  ['wg', ['#FFFFFF', '#63BE7B']],
+  ['bwr', ['#5A8AC6', '#FFFFFF', '#F8696B']]
+]
+
+/** Меню «Условное форматирование» с подменю, как в Excel. */
+function cfMenuItems(emit) {
+  const cf = (kind, arg) => () => emit('cf', {kind, arg})
+  const sw = css => `<span class="cf-swatch" style="background:${css}"></span>`
+  return [
+    {label: t('cf.highlight'), icon: 'highlight', items: [
+      {label: t('cf.k.greaterThan') + '…', onClick: cf('greaterThan')},
+      {label: t('cf.k.lessThan') + '…', onClick: cf('lessThan')},
+      {label: t('cf.k.between') + '…', onClick: cf('between')},
+      {label: t('cf.k.equal') + '…', onClick: cf('equal')},
+      {label: t('cf.k.text') + '…', onClick: cf('text')},
+      {label: t('cf.k.duplicate') + '…', onClick: cf('duplicate')},
+      {label: t('cf.k.blanks'), onClick: cf('blanks')}
+    ]},
+    {label: t('cf.topBottom'), icon: 'leaderboard', items: [
+      {label: t('cf.k.top') + '…', onClick: cf('top')},
+      {label: t('cf.k.topPct') + '…', onClick: cf('topPct')},
+      {label: t('cf.k.bottom') + '…', onClick: cf('bottom')},
+      {label: t('cf.k.bottomPct') + '…', onClick: cf('bottomPct')},
+      {divider: true},
+      {label: t('cf.k.aboveAverage'), onClick: cf('aboveAverage')},
+      {label: t('cf.k.belowAverage'), onClick: cf('belowAverage')}
+    ]},
+    {label: t('cf.dataBars'), icon: 'bar_chart', items: BAR_COLORS.map(([k, c]) => ({
+      label: sw(`linear-gradient(90deg,${c},${c}33)`) + escapeHtml(t('cf.color.' + k)), onClick: cf('dataBar', c)
+    }))},
+    {label: t('cf.colorScales'), icon: 'gradient', items: SCALES.map(([k, cols]) => ({
+      label: sw(`linear-gradient(90deg,${cols.join(',')})`) + escapeHtml(t('cf.scale.' + k)), onClick: cf('colorScale', cols)
+    }))},
+    {divider: true},
+    {label: t('cf.k.formula') + '…', icon: 'functions', onClick: cf('formula')},
+    {divider: true},
+    {label: t('cf.clearSel'), icon: 'format_clear', onClick: () => emit('cfClear', 'selection')},
+    {label: t('cf.clearSheet'), icon: 'delete_sweep', onClick: () => emit('cfClear', 'sheet')}
+  ]
+}
 
 export class Toolbar extends ExcelComponent {
   static className = 'excel__toolbar'
@@ -208,7 +280,8 @@ export class Toolbar extends ExcelComponent {
       'v-bottom': v === 'bottom',
       'wrap': !!st.wrap,
       'merged': !!info.merged,
-      'grid': !info.hideGrid
+      'grid': !info.hideGrid,
+      'filter': !!info.filter
     }
     root.querySelectorAll('[data-toggle]').forEach(el => {
       el.classList.toggle('active', !!state[el.dataset.toggle])
@@ -338,6 +411,9 @@ export class Toolbar extends ExcelComponent {
           {label: t('menu.deleteRows', {n: ''}).trim(), danger: true, onClick: () => this.emit('deleteRows')},
           {label: t('menu.deleteCols', {n: ''}).trim(), danger: true, onClick: () => this.emit('deleteCols')}
         ])
+        return
+      case 'cfMenu':
+        this.menuAt(el, cfMenuItems((c, a) => this.emit(c, a)))
         return
       case 'freezeMenu':
         this.menuAt(el, [

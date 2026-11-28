@@ -13,7 +13,19 @@ import {openFindDialog} from '@/components/dialog/findDialog'
 import {changeDecimals, isGeneral} from '@core/format/numfmt'
 import {escapeHtml} from '@core/utils'
 import {t} from '@/i18n'
-import {assistKeydown, hideAssist, updateAssist} from '@/components/formula/assist'
+import {assistKeydown, hideAssist, setAssistNames, updateAssist} from '@/components/formula/assist'
+import {CondFormatter} from '@core/format/condFormat'
+import {checkValue, findValidation, listItems} from '@core/format/validation'
+import {columnValues, hiddenByFilter} from '@core/format/filter'
+import {compareValues} from '@core/formula/values'
+import {quoteSheetName} from '@core/formula/refShift'
+import {isValidName} from '@/redux/rootReducer'
+import {choiceDialog} from '@/components/dialog/promptDialog'
+import {
+  cfRuleDialog, defineNameDialog, nameManagerDialog, noteDialog, validationDialog
+} from '@/components/dialog/featureDialogs'
+import {closeFilterPopup, openFilterPopup} from './filterPopup'
+import {toast} from '@/components/dialog/toast'
 
 const BUFFER_ROWS = 12
 const BUFFER_COLS = 4
@@ -39,14 +51,57 @@ function parseId(id) {
   return [+id.slice(0, i), +id.slice(i + 1)]
 }
 
+/** Абсолютная ссылка на диапазон листа для имени: 'Лист 1'!$A$1:$B$5. */
+export function absRef(sheetName, g) {
+  const a = `$${colToLetters(g.c1)}$${g.r1 + 1}`
+  const b = `$${colToLetters(g.c2)}$${g.r2 + 1}`
+  return quoteSheetName(sheetName) + '!' + (a === b ? a : `${a}:${b}`)
+}
+
+/** Разбор ссылки имени "Лист!$A$1:$B$2" -> {sheet, range} (или null для формул/констант). */
+export function parseAbsRef(ref) {
+  const m = /^(?:'((?:[^']|'')+)'|([^'!]+))!\$?([A-Za-z]{1,3})\$?(\d+)(?::\$?([A-Za-z]{1,3})\$?(\d+))?$/.exec(String(ref).trim())
+  if (!m) return null
+  const sheet = (m[1] !== undefined ? m[1].replace(/''/g, "'") : m[2])
+  const r1 = +m[4] - 1
+  const c1 = lettersToCol(m[3])
+  const r2 = m[6] ? +m[6] - 1 : r1
+  const c2 = m[5] ? lettersToCol(m[5]) : c1
+  return {sheet, range: rect(r1, c1, r2, c2)}
+}
+
+/** Порядок строк [start..r2] по вычисленным значениям столбца (пустые в конце). */
+function displayOrder(display, sheetIndex, start, r2, col, asc) {
+  const rows = []
+  for (let r = start; r <= r2; r++) rows.push(r)
+  const keys = new Map(rows.map(r => {
+    const v = display.cell(sheetIndex, r, col).value
+    return [r, v === '' ? null : v]
+  }))
+  return rows.sort((a, b) => {
+    const x = keys.get(a)
+    const y = keys.get(b)
+    if (x === null && y === null) return a - b
+    if (x === null) return 1
+    if (y === null) return -1
+    let cmp = 0
+    try {
+      cmp = compareValues(x, y)
+    } catch {
+      cmp = 0
+    }
+    return (asc ? cmp : -cmp) || a - b
+  })
+}
+
 export class Table extends ExcelComponent {
   static className = 'excel__table'
 
   constructor($root, options) {
     super($root, {
       name: 'Table',
-      listeners: ['mousedown', 'dblclick', 'contextmenu', 'click'],
-      subscribe: ['sheets', 'activeSheet'],
+      listeners: ['mousedown', 'dblclick', 'contextmenu', 'click', 'mouseover'],
+      subscribe: ['sheets', 'activeSheet', 'names'],
       ...options
     })
   }
@@ -73,7 +128,11 @@ export class Table extends ExcelComponent {
                   aria-label="${escapeHtml(t('table.editorLabel'))}"></textarea>
         <div class="fill-preview"></div>
         <div class="resize-guide"></div>
+        <div class="spill-outline"></div>
+        <button type="button" class="dv-arrow" tabindex="-1" title="${escapeHtml(t('dv.pick'))}"><i class="material-icons">arrow_drop_down</i></button>
+        <div class="dv-prompt"></div>
       </div>
+      <div class="note-pop"></div>
     `
   }
 
@@ -94,13 +153,22 @@ export class Table extends ExcelComponent {
 
   refresh() {
     const s = this.state
-    if (s.sheets !== this._sheetsRef || s.activeSheet !== this._activeRef) {
+    if (s.sheets !== this._sheetsRef || s.activeSheet !== this._activeRef || s.names !== this._namesRef) {
       this._sheetsRef = s.sheets
       this._activeRef = s.activeSheet
-      this.display = new SheetDisplay(s.sheets)
+      this._namesRef = s.names
+      this.display = new SheetDisplay(s.sheets, undefined, s.names)
+      this.cf = new CondFormatter(this.sheet, this.sheetIndex, this.display)
       this.geo = sheetGeometry(this.sheet)
       this.merges = mergeIndex(this.sheet)
+      setAssistNames(s.names || [])
     }
+  }
+
+  /** Скрыта ли строка/столбец. */
+  isHidden(axis, i) {
+    const map = axis === 'row' ? this.sheet.hiddenRows : this.sheet.hiddenCols
+    return !!(map && map[i])
   }
 
   freeze() {
@@ -124,6 +192,10 @@ export class Table extends ExcelComponent {
     this.layer = root.querySelector('.zoom-layer')
     this.gridWrap = root.querySelector('.grid-wrap')
     this.ta = root.querySelector('.cell-editor')
+    this.spillEl = root.querySelector('.spill-outline')
+    this.dvArrow = root.querySelector('.dv-arrow')
+    this.dvPrompt = root.querySelector('.dv-prompt')
+    this.notePop = root.querySelector('.note-pop')
     this.fillPreview = root.querySelector('.fill-preview')
     this.guide = root.querySelector('.resize-guide')
     try {
@@ -177,6 +249,7 @@ export class Table extends ExcelComponent {
     document.removeEventListener('paste', this.onPaste)
     window.removeEventListener('resize', this.onResizeWin)
     closeContextMenu()
+    closeFilterPopup()
     super.destroy()
   }
 
@@ -267,6 +340,10 @@ export class Table extends ExcelComponent {
       freeze: this.freeze(),
       merges: this.merges,
       tables: sheet.tables || [],
+      cf: this.cf,
+      filter: sheet.autoFilter
+        ? {...sheet.autoFilter, active: Object.keys(sheet.autoFilter.columns || {}).length > 0}
+        : null,
       width: ROW_HEAD_WIDTH + this.geo.cols.total + ADD_SIZE,
       height: HEADER_HEIGHT + this.geo.rows.total + ADD_SIZE
     }
@@ -278,6 +355,7 @@ export class Table extends ExcelComponent {
     }
     this.paintSelection()
     this.positionEditor()
+    this.paintOverlays()
   }
 
   onScroll() {
@@ -330,6 +408,57 @@ export class Table extends ExcelComponent {
     this.emitSelection()
   }
 
+  /** Прямоугольник диапазона в координатах слоя (как у редактора). */
+  boxOf(g) {
+    return {
+      x: ROW_HEAD_WIDTH + this.geo.cols.offset(g.c1),
+      y: HEADER_HEIGHT + this.geo.rows.offset(g.r1),
+      w: this.geo.cols.span(g.c1, g.c2),
+      h: this.geo.rows.span(g.r1, g.r2)
+    }
+  }
+
+  /** Диапазон разлива, к которому относится активная ячейка (якорь или часть). */
+  spillAt(r, c) {
+    const ev = this.display.ev
+    const raw = this.sheet.dataState[`${r}:${c}`]
+    try {
+      if (raw && raw.startsWith('=')) return ev.spillRangeOf(this.sheetIndex, r, c)
+      if (raw) return null
+      const a = ev.spillAnchorOf(this.sheetIndex, r, c)
+      return a ? ev.spillRangeOf(this.sheetIndex, a.row, a.col) : null
+    } catch {
+      return null
+    }
+  }
+
+  /** Рамка разлива, стрелка списка проверки данных и подсказка ввода. */
+  paintOverlays() {
+    if (!this.spillEl || !this.geo) return
+    const {ar, ac} = this.sel
+    const sp = this.spillAt(ar, ac)
+    if (sp) {
+      const b = this.boxOf(sp)
+      Object.assign(this.spillEl.style, {display: 'block', left: b.x + 'px', top: b.y + 'px', width: b.w + 'px', height: b.h + 'px'})
+    } else {
+      this.spillEl.style.display = 'none'
+    }
+    const dv = this.mode === 'ready' ? findValidation(this.sheet, ar, ac) : null
+    const m = findMerge(this.sheet, ar, ac)
+    const cellBox = this.boxOf(m || {r1: ar, c1: ac, r2: ar, c2: ac})
+    if (dv && dv.type === 'list') {
+      Object.assign(this.dvArrow.style, {display: 'flex', left: cellBox.x + cellBox.w + 1 + 'px', top: cellBox.y + cellBox.h - 18 + 'px'})
+    } else {
+      this.dvArrow.style.display = 'none'
+    }
+    if (dv && dv.prompt) {
+      this.dvPrompt.textContent = dv.prompt
+      Object.assign(this.dvPrompt.style, {display: 'block', left: cellBox.x + 12 + 'px', top: cellBox.y + cellBox.h + 6 + 'px'})
+    } else {
+      this.dvPrompt.style.display = 'none'
+    }
+  }
+
   paintSelection() {
     const root = this.gridWrap
     if (!root || !this.geo) return
@@ -379,14 +508,38 @@ export class Table extends ExcelComponent {
     })
   }
 
+  /** Имя, точно совпадающее с выделением (показывается в поле имени, как в Excel). */
+  nameForRange(g) {
+    for (const n of this.state.names || []) {
+      const p = parseAbsRef(n.ref)
+      if (p && p.sheet.toLowerCase() === this.sheet.name.toLowerCase() &&
+        p.range.r1 === g.r1 && p.range.c1 === g.c1 && p.range.r2 === g.r2 && p.range.c2 === g.c2) {
+        return n.name
+      }
+    }
+    return null
+  }
+
   emitSelection() {
     const {ar, ac} = this.sel
     const id = `${ar}:${ac}`
     const sheet = this.sheet
     const g = this.range
-    const raw = sheet.dataState[id] ?? ''
+    let raw = sheet.dataState[id] ?? ''
+    let ghost = false
+    if (raw === '') {
+      // ячейка разлива показывает формулу якоря серым, как в Excel
+      const a = this.display.ev.spillAnchorOf(this.sheetIndex, ar, ac)
+      if (a) {
+        raw = sheet.dataState[`${a.row}:${a.col}`] ?? ''
+        ghost = true
+      }
+    }
+    this.paintOverlays()
     this.$emit('table:select', {
-      ref: refText(ar, ac),
+      ghost,
+      filter: !!sheet.autoFilter,
+      ref: this.nameForRange(g) || refText(ar, ac),
       range: g,
       rangeText: rangeText(g),
       raw,
@@ -408,7 +561,10 @@ export class Table extends ExcelComponent {
     let sum = 0
     let min = Infinity
     let max = -Infinity
+    const hr = sheet.hiddenRows
+    const hc = sheet.hiddenCols
     const visit = (r, c) => {
+      if ((hr && hr[r]) || (hc && hc[c])) return // скрытые фильтром не считаются
       const raw = sheet.dataState[`${r}:${c}`]
       if (raw === undefined || raw === '') return
       count++
@@ -615,18 +771,249 @@ export class Table extends ExcelComponent {
       if (fillSelection) {
         this.fillSelectionWith(value, r, c)
       } else if (value !== original) {
-        const id = `${r}:${c}`
-        const st = this.sheet.stylesState[id]
-        const numFmt = value.startsWith('=') && isGeneral(st?.numFmt)
-          ? this.display.formatForFormula(value, this.sheetIndex)
-          : undefined
-        this.$dispatch(actions.changeText({id, value, numFmt}))
+        const dv = findValidation(this.sheet, r, c)
+        if (dv && !checkValue(dv, value, this.display, this.sheetIndex, r, c, this.state.names)) {
+          this.rejectEntry(dv, value, r, c, dir, reverse)
+          return
+        }
+        this.writeCell(r, c, value)
       }
     }
     if (dir !== 'none' && !fillSelection) {
       const dirs = {down: [1, 0], up: [-1, 0], right: [0, 1], left: [0, -1]}
       const [dr, dc] = dirs[dir] || [0, 0]
       this.moveInSelection(reverse ? -dr : dr, reverse ? -dc : dc)
+    }
+    this.focus()
+  }
+
+  writeCell(r, c, value) {
+    const id = `${r}:${c}`
+    const st = this.sheet.stylesState[id]
+    const numFmt = value.startsWith('=') && isGeneral(st?.numFmt)
+      ? this.display.formatForFormula(value, this.sheetIndex)
+      : undefined
+    this.$dispatch(actions.changeText({id, value, numFmt}))
+  }
+
+  /** Ввод не прошёл проверку данных: стоп / предупреждение / сообщение (как в Excel). */
+  async rejectEntry(dv, value, r, c, dir, reverse) {
+    const style = dv.errorStyle || 'stop'
+    const title = dv.errorTitle || t('dv.errorDefaultTitle')
+    const text = dv.error || t('dv.errorDefault')
+    let accept = false
+    if (style === 'stop') {
+      const ans = await choiceDialog(title, text, [
+        {label: t('dialog.cancel'), value: 'cancel'},
+        {label: t('dv.retry'), value: 'retry', primary: true}
+      ])
+      if (ans === 'retry') {
+        this.setActive(r, c)
+        this.afterSelect(false)
+        this.startEdit('edit', value)
+        return
+      }
+    } else if (style === 'warning') {
+      const ans = await choiceDialog(title, text + '\n' + t('dv.continue'), [
+        {label: t('dialog.cancel'), value: 'cancel'},
+        {label: t('dv.no'), value: 'no'},
+        {label: t('dv.yes'), value: 'yes', primary: true}
+      ])
+      if (ans === 'no') {
+        this.setActive(r, c)
+        this.afterSelect(false)
+        this.startEdit('edit', value)
+        return
+      }
+      accept = ans === 'yes'
+    } else {
+      accept = (await choiceDialog(title, text, [
+        {label: t('dialog.cancel'), value: 'cancel'},
+        {label: t('dialog.ok'), value: 'ok', primary: true}
+      ])) === 'ok'
+    }
+    if (accept) {
+      this.writeCell(r, c, value)
+      const dirs = {down: [1, 0], up: [-1, 0], right: [0, 1], left: [0, -1]}
+      const [dr, dc] = dirs[dir] || [0, 0]
+      if (dr || dc) this.moveInSelection(reverse ? -dr : dr, reverse ? -dc : dc)
+    }
+    this.focus()
+  }
+
+  /** Alt+↓: список проверки данных или фильтр в шапке. */
+  openDropdown() {
+    const {ar, ac} = this.sel
+    const af = this.sheet.autoFilter
+    if (af && ar === af.range.r1 && ac >= af.range.c1 && ac <= af.range.c2) {
+      const btn = this.gridWrap.querySelector(`[data-filter-col="${ac}"]`)
+      if (btn) this.openFilter(ac, btn)
+      return
+    }
+    const dv = findValidation(this.sheet, ar, ac)
+    if (dv && dv.type === 'list') this.openList(dv)
+  }
+
+  /** Выпадающий список значений проверки данных под ячейкой. */
+  openList(dv) {
+    const {ar, ac} = this.sel
+    const items = listItems(dv, this.display, this.sheetIndex, ar, ac)
+    const b = this.dvArrow.getBoundingClientRect()
+    const cell = this.gridWrap.querySelector(`.cell[data-id="${ar}:${ac}"]`)
+    const x = cell ? cell.getBoundingClientRect().left : b.left - 100
+    const current = this.display.cell(this.sheetIndex, ar, ac).text
+    showContextMenu(x, b.bottom + 1, items.length
+      ? items.map(it => ({
+          label: escapeHtml(it),
+          checked: it === current,
+          onClick: () => {
+            this.writeCell(ar, ac, it)
+            this.focus()
+          }
+        }))
+      : [{label: escapeHtml(t('dv.emptyList')), onClick: () => this.focus()}])
+  }
+
+  // ---------------- автофильтр ----------------
+
+  openFilter(col, btn) {
+    const af = this.sheet.autoFilter
+    if (!af) return
+    const values = columnValues(this.display, this.sheetIndex, af.range, col)
+    const cur = af.columns[col]
+    const head = this.display.cell(this.sheetIndex, af.range.r1, col).text || colToLetters(col)
+    openFilterPopup(btn, {
+      title: head,
+      values,
+      allowed: cur ? new Set(cur.values) : null,
+      onSort: asc => {
+        const g = af.range
+        const order = displayOrder(this.display, this.sheetIndex, g.r1 + 1, g.r2, col, asc)
+        this.$dispatch(actions.sortRange({range: g, col, asc, header: true, order}))
+        this.reapplyFilter()
+        this.focus()
+      },
+      onApply: list => {
+        const columns = {...af.columns}
+        if (list) columns[col] = {values: list}
+        else delete columns[col]
+        this.applyFilterColumns(columns)
+        this.focus()
+      }
+    })
+  }
+
+  applyFilterColumns(columns) {
+    const af = this.sheet.autoFilter
+    if (!af) return
+    const hidden = hiddenByFilter(this.display, this.sheetIndex, af.range, columns)
+    this.$dispatch(actions.applyFilter({columns, hidden}))
+    // активная ячейка не должна остаться в скрытой строке
+    if (this.isHidden('row', this.sel.ar)) {
+      this.setActive(af.range.r1, this.sel.ac)
+    }
+    this.afterSelect(false)
+  }
+
+  reapplyFilter() {
+    const af = this.sheet.autoFilter
+    if (af) this.applyFilterColumns(af.columns)
+  }
+
+  toggleFilter() {
+    const s = this.sheet
+    if (s.autoFilter) {
+      this.$dispatch(actions.setAutoFilter(null))
+      return
+    }
+    let g = this.range
+    if (g.r1 === g.r2 && g.c1 === g.c2) g = currentRegion(s, g.r1, g.c1)
+    if (g.r1 === g.r2) {
+      toast(t('filter.needData'))
+      return
+    }
+    this.$dispatch(actions.setAutoFilter(g))
+  }
+
+  // ---------------- примечания ----------------
+
+  async editNote() {
+    const {ar, ac} = this.sel
+    const id = `${ar}:${ac}`
+    const cur = (this.sheet.comments || {})[id] || ''
+    const text = await noteDialog(t(cur ? 'note.edit' : 'note.add', {cell: refText(ar, ac)}), cur)
+    if (text !== null) this.$dispatch(actions.setComment({id, text: text.trim() ? text : null}))
+    this.focus()
+  }
+
+  onMouseover(event) {
+    const cell = event.target.closest && event.target.closest('.cell.has-note')
+    const pop = this.notePop
+    if (!pop) return
+    if (!cell) {
+      pop.style.display = 'none'
+      return
+    }
+    const text = (this.sheet.comments || {})[cell.dataset.id]
+    if (!text) return
+    const b = cell.getBoundingClientRect()
+    pop.textContent = text
+    pop.style.display = 'block'
+    pop.style.left = Math.min(b.right + 8, window.innerWidth - 260) + 'px'
+    pop.style.top = Math.max(4, b.top - 4) + 'px'
+  }
+
+  // ---------------- проверка данных, условное форматирование, имена ----------------
+
+  async editValidation() {
+    const g = this.range
+    const cur = findValidation(this.sheet, this.sel.ar, this.sel.ac)
+    const res = await validationDialog(cur)
+    if (res === 'clear') this.$dispatch(actions.setValidation({range: g, rule: null}))
+    else if (res) this.$dispatch(actions.setValidation({range: g, rule: res.rule}))
+    this.focus()
+  }
+
+  async addCf(kind, arg) {
+    const g = this.range
+    let rule = null
+    if (kind === 'dataBar') rule = {type: 'dataBar', color: arg}
+    else if (kind === 'colorScale') rule = {type: 'colorScale', colors: arg}
+    else if (kind === 'aboveAverage' || kind === 'belowAverage') {
+      rule = {type: 'aboveAverage', below: kind === 'belowAverage', style: {backgroundColor: '#FFC7CE', color: '#9C0006'}}
+    } else if (kind === 'blanks') {
+      rule = {type: 'blanks', style: {backgroundColor: '#FFEB9C'}}
+    } else {
+      const v = this.display.cell(this.sheetIndex, this.sel.ar, this.sel.ac)
+      const sample = typeof v.value === 'number' ? String(v.value) : v.text
+      rule = await cfRuleDialog(kind, {a: kind === 'between' ? '' : sample})
+    }
+    if (rule) this.$dispatch(actions.addCondFormat(g, rule))
+    this.focus()
+  }
+
+  async defineName() {
+    const g = this.range
+    const head = this.display.cell(this.sheetIndex, g.r1, g.c1).text
+    const guess = head && isValidName(head.replace(/\s+/g, '_')) ? head.replace(/\s+/g, '_') : ''
+    const res = await defineNameDialog(guess, absRef(this.sheet.name, g))
+    if (res) {
+      if (!isValidName(res.name)) {
+        toast(t('names.invalid', {name: res.name}))
+      } else {
+        const names = (this.state.names || []).filter(n => n.name.toLowerCase() !== res.name.toLowerCase())
+        this.$dispatch(actions.setNames([...names, res]))
+      }
+    }
+    this.focus()
+  }
+
+  async manageNames() {
+    const list = await nameManagerDialog(this.state.names || [], absRef(this.sheet.name, this.range))
+    if (list) {
+      const bad = list.filter(n => !isValidName(n.name))
+      if (bad.length) toast(t('names.invalid', {name: bad.map(n => n.name).join(', ')}))
+      this.$dispatch(actions.setNames(list))
     }
     this.focus()
   }
@@ -763,11 +1150,26 @@ export class Table extends ExcelComponent {
 
   // ---------------- навигация ----------------
 
+  /** Сдвиг на шаг с пропуском скрытых строк/столбцов. */
+  stepVisible(r, c, dr, dc) {
+    const s = this.sheet
+    const clampR = v => Math.max(0, Math.min(s.rowsCount - 1, v))
+    const clampC = v => Math.max(0, Math.min(s.colsCount - 1, v))
+    let nr = clampR(r + dr)
+    let nc = clampC(c + dc)
+    const sr = Math.sign(dr)
+    const sc = Math.sign(dc)
+    while (sr && this.isHidden('row', nr) && nr + sr >= 0 && nr + sr < s.rowsCount) nr += sr
+    while (sc && this.isHidden('col', nc) && nc + sc >= 0 && nc + sc < s.colsCount) nc += sc
+    if (this.isHidden('row', nr)) nr = r
+    if (this.isHidden('col', nc)) nc = c
+    return [nr, nc]
+  }
+
   move(dr, dc, extend) {
     const s = this.sheet
     if (extend) {
-      const er = Math.max(0, Math.min(s.rowsCount - 1, this.sel.er + dr))
-      const ec = Math.max(0, Math.min(s.colsCount - 1, this.sel.ec + dc))
+      const [er, ec] = this.stepVisible(this.sel.er, this.sel.ec, dr, dc)
       this.extendTo(er, ec)
     } else {
       let {ar: r, ac: c} = this.sel
@@ -776,8 +1178,7 @@ export class Table extends ExcelComponent {
         if (dr > 0) r = m.r2
         if (dc > 0) c = m.c2
       }
-      r = Math.max(0, Math.min(s.rowsCount - 1, r + dr))
-      c = Math.max(0, Math.min(s.colsCount - 1, c + dc))
+      ;[r, c] = this.stepVisible(r, c, dr, dc)
       this.setActive(r, c)
     }
     this.afterSelect()
@@ -860,9 +1261,20 @@ export class Table extends ExcelComponent {
   }
 
   gotoRef(text) {
-    const v = String(text || '').trim()
+    let v = String(text || '').trim()
+    const named = (this.state.names || []).find(n => n.name.toLowerCase() === v.toLowerCase())
+    if (named) {
+      const p = parseAbsRef(named.ref)
+      if (p) v = `${quoteSheetName(p.sheet)}!${rangeText(p.range)}`
+    }
     let m = /^(?:(.+)!)?\$?([A-Za-z]{1,3})\$?(\d+)(?::\$?([A-Za-z]{1,3})\$?(\d+))?$/.exec(v)
     if (!m) {
+      if (!named && isValidName(v)) {
+        // как в Excel: новое имя в поле имени задаёт имя выделенному диапазону
+        const names = [...(this.state.names || []), {name: v, ref: absRef(this.sheet.name, this.range)}]
+        this.$dispatch(actions.setNames(names))
+        toast(t('names.created', {name: v}))
+      }
       this.emitSelection()
       this.focus()
       return
@@ -901,6 +1313,11 @@ export class Table extends ExcelComponent {
     const ctrl = e.ctrlKey || e.metaKey
     const k = e.key
     const arrows = {ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1]}
+    if (k === 'ArrowDown' && e.altKey) {
+      e.preventDefault()
+      this.openDropdown()
+      return
+    }
     if (arrows[k]) {
       e.preventDefault()
       const [dr, dc] = arrows[k]
@@ -922,10 +1339,14 @@ export class Table extends ExcelComponent {
         KeyF: () => this.openFind(false),
         KeyH: () => this.openFind(true),
         Semicolon: () => this.insertNow(e.shiftKey),
-        Space: () => this.selectWhole('col')
+        Space: () => this.selectWhole('col'),
+        KeyL: () => (e.shiftKey ? this.command('filter') : null),
+        Digit9: () => this.command(e.shiftKey ? 'unhideRows' : 'hideRows'),
+        Digit0: () => this.command(e.shiftKey ? 'unhideCols' : 'hideCols'),
+        F3: () => this.command('nameManager')
       }
       const fn = map[code] || (key === ';' ? map.Semicolon : null)
-      if (fn) {
+      if (fn && !(code === 'KeyL' && !e.shiftKey)) {
         e.preventDefault()
         fn()
         return
@@ -956,7 +1377,13 @@ export class Table extends ExcelComponent {
         break
       case 'F2':
         e.preventDefault()
-        this.startEdit('edit', this.sheet.dataState[`${this.sel.ar}:${this.sel.ac}`] ?? '')
+        if (e.shiftKey) this.command('note')
+        else this.startEdit('edit', this.sheet.dataState[`${this.sel.ar}:${this.sel.ac}`] ?? '')
+        break
+      case 'F3':
+        e.preventDefault()
+        if (e.shiftKey) this.$emit('formula:openPanel')
+        else this.command('nameManager')
         break
       case 'Delete':
         e.preventDefault()
@@ -1052,6 +1479,19 @@ export class Table extends ExcelComponent {
     if (event.button !== 0) return
     const target = event.target
     closeContextMenu()
+    const fbtn = target.closest('[data-filter-col]')
+    if (fbtn) {
+      event.preventDefault()
+      if (this.mode !== 'ready') this.commit('none')
+      this.openFilter(+fbtn.dataset.filterCol, fbtn)
+      return
+    }
+    if (target.closest('.dv-arrow')) {
+      event.preventDefault()
+      const dv = findValidation(this.sheet, this.sel.ar, this.sel.ac)
+      if (dv && dv.type === 'list') this.openList(dv)
+      return
+    }
     const head = target.closest('[data-chart-head]')
     if (head && !target.closest('.chart-card__close')) {
       this.startChartDrag(head.closest('.chart-card'), event)
@@ -1471,6 +1911,12 @@ export class Table extends ExcelComponent {
       } else if (rows > 1 || cols > 1) {
         items.push({label: t('menu.merge'), icon: 'call_merge', onClick: () => this.command('merge')})
       }
+      const note = (this.sheet.comments || {})[`${this.sel.ar}:${this.sel.ac}`]
+      items.push(
+          {label: t(note ? 'menu.editNote' : 'menu.addNote'), icon: 'sticky_note_2', hint: 'Shift+F2', onClick: () => this.command('note')},
+          ...(note ? [{label: t('menu.deleteNote'), icon: 'speaker_notes_off', onClick: () => this.command('deleteNote')}] : []),
+          {label: t('menu.defineName'), icon: 'label', onClick: () => this.command('defineName')},
+          {divider: true})
       items.push({
         label: t('menu.freezeHere'),
         icon: 'ac_unit',
@@ -1490,7 +1936,10 @@ export class Table extends ExcelComponent {
         }
       }
     } else {
-      items.push({divider: true}, {
+      items.push({divider: true},
+          {label: t(colH ? 'menu.hideCols' : 'menu.hideRows'), icon: 'visibility_off', hint: colH ? 'Ctrl+0' : 'Ctrl+9', onClick: () => this.command(colH ? 'hideCols' : 'hideRows')},
+          {label: t(colH ? 'menu.unhideCols' : 'menu.unhideRows'), icon: 'visibility', onClick: () => this.command(colH ? 'unhideCols' : 'unhideRows')},
+          {divider: true}, {
         label: t(colH ? 'menu.autofitCol' : 'menu.resetRow'),
         onClick: () => (colH ? this.autofitColumn(+colH.dataset.col)
           : this.$dispatch(actions.tableResize({type: 'row', id: rowH.dataset.row, value: this.geo.rows.def})))
@@ -1523,10 +1972,12 @@ export class Table extends ExcelComponent {
     const tsv = []
     const html = []
     for (let r = g.r1; r <= g.r2; r++) {
+      if (this.isHidden('row', r)) continue // как в Excel: скрытые фильтром не копируются
       const line = []
       const tline = []
       const hline = []
       for (let c = g.c1; c <= g.c2; c++) {
+        if (this.isHidden('col', c)) continue
         const id = `${r}:${c}`
         const st = sheet.stylesState[id]
         line.push({value: sheet.dataState[id] || '', style: st})
@@ -1838,8 +2289,14 @@ export class Table extends ExcelComponent {
       case 'sort': {
         let rg = g
         if (g.r1 === g.r2 && g.c1 === g.c2) rg = currentRegion(this.sheet, g.r1, g.c1)
-        const header = guessHeader(this.sheet, rg)
-        this.$dispatch(actions.sortRange({range: rg, col: this.sel.ac, asc: !!arg, header}))
+        const af = this.sheet.autoFilter
+        const inFilter = af && rg.r1 >= af.range.r1 && rg.r2 <= af.range.r2
+        if (inFilter) rg = af.range
+        const header = inFilter || guessHeader(this.sheet, rg)
+        const start = header ? rg.r1 + 1 : rg.r1
+        const order = displayOrder(this.display, this.sheetIndex, start, rg.r2, this.sel.ac, !!arg)
+        this.$dispatch(actions.sortRange({range: rg, col: this.sel.ac, asc: !!arg, header, order}))
+        if (inFilter) this.reapplyFilter()
         break
       }
       case 'autosum':
@@ -1912,6 +2369,61 @@ export class Table extends ExcelComponent {
       case 'fill':
         this.fillDirection(arg)
         break
+      case 'note':
+        this.editNote()
+        return
+      case 'deleteNote': {
+        const ids = this.rangeIds().filter(id => (this.sheet.comments || {})[id])
+        if (ids.length > 1) this.$dispatch(actions.clearRange({range: g, what: 'comments'}))
+        else this.$dispatch(actions.setComment({id: `${this.sel.ar}:${this.sel.ac}`, text: null}))
+        break
+      }
+      case 'filter':
+        this.toggleFilter()
+        break
+      case 'clearFilter':
+        if (this.sheet.autoFilter) this.applyFilterColumns({})
+        break
+      case 'reapplyFilter':
+        this.reapplyFilter()
+        break
+      case 'validation':
+        this.editValidation()
+        return
+      case 'cf':
+        this.addCf(arg.kind, arg.arg)
+        return
+      case 'cfClear':
+        this.$dispatch(actions.clearCondFormats(arg === 'sheet' ? null : g))
+        break
+      case 'defineName':
+        this.defineName()
+        return
+      case 'nameManager':
+        this.manageNames()
+        return
+      case 'hideRows':
+      case 'unhideRows':
+      case 'hideCols':
+      case 'unhideCols': {
+        const rows = name.endsWith('Rows')
+        const hide = name.startsWith('hide')
+        // «Показать» по выделению из одной линии раскрывает и соседние скрытые
+        let from = rows ? g.r1 : g.c1
+        let to = rows ? g.r2 : g.c2
+        if (!hide && from === to) {
+          const axis = rows ? 'row' : 'col'
+          while (from > 0 && this.isHidden(axis, from - 1)) from--
+          const max = rows ? this.sheet.rowsCount : this.sheet.colsCount
+          while (to < max - 1 && this.isHidden(axis, to + 1)) to++
+        }
+        this.$dispatch(actions.hideLines({axis: rows ? 'row' : 'col', from, to, hidden: hide}))
+        if (hide) {
+          const [r, c] = this.stepVisible(rows ? g.r2 : this.sel.ar, rows ? this.sel.ac : g.c2, rows ? 1 : 0, rows ? 0 : 1)
+          this.setActive(r, c)
+        }
+        break
+      }
       default:
         break
     }
