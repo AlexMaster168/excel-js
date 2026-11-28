@@ -1,307 +1,1223 @@
+// Реестр функций формул. Единый источник для движка и панели функций.
+// Аргумент — Val: скаляр, ошибка или Matrix (диапазон/массив).
+// Описания на разных языках — в functionDocs.ts.
+
+import {Matrix} from '@core/formula/matrix'
+import type {Val} from '@core/formula/matrix'
+import type {Node} from '@core/formula/parser'
+import type {CallContext} from '@core/formula/evaluator'
 import {
   FormulaError,
+  compareValues,
+  dateToSerial,
+  nowSerial,
+  parseDateText,
+  serialToParts,
+  todaySerial,
   toBoolean,
   toNumber,
   toText
 } from '@core/formula/values'
-import type {FormulaValue} from '@core/formula/values'
+import type {CellValue, Scalar} from '@core/formula/values'
+import {formatNumber} from '@core/format/numfmt'
 
-export type FunctionCategory = 'math' | 'stat' | 'logic' | 'text' | 'date'
+export type FunctionCategory =
+  | 'math' | 'stat' | 'logic' | 'text' | 'date' | 'lookup' | 'info' | 'finance'
 
-export const CATEGORY_LABELS: Record<FunctionCategory, string> = {
-  math: 'Математические',
-  stat: 'Статистические',
-  logic: 'Логические',
-  text: 'Текстовые',
-  date: 'Дата и время'
-}
+export const CATEGORIES: FunctionCategory[] =
+  ['math', 'stat', 'logic', 'text', 'date', 'lookup', 'info', 'finance']
+
+/** Формат результата: date/time — автоформат ячейки, pass — как у аргументов. */
+export type ReturnHint = 'date' | 'datetime' | 'time' | 'pass'
 
 export interface FormulaFunction {
   name: string
   category: FunctionCategory
-  description: string
   syntax: string
-  apply: (args: FormulaValue[][]) => FormulaValue
+  returns?: ReturnHint
+  /** Аргументы, по которым наследуется формат при returns: 'pass'. */
+  passArgs?: number[]
+  apply?: (args: Val[], ctx: CallContext) => Val
+  lazy?: (nodes: Node[], ctx: CallContext) => Val
 }
 
-// --- Хелперы для работы с аргументами ---
-// Каждый аргумент — массив значений: скаляр это [v], диапазон A1:B3 это [v1, v2, ...].
+// ---------------- хелперы аргументов ----------------
 
-/** Все числа из всех аргументов (нечисловой текст/пустые игнорируются). */
-function nums(args: FormulaValue[][]): number[] {
+function scalar(v: Val | undefined): Scalar {
+  if (v === undefined) return null
+  const x = v instanceof Matrix ? v.get(0, 0) : v
+  if (x instanceof FormulaError) throw x
+  return x
+}
+
+function num(a: Val[], i: number, def?: number): number {
+  if ((a[i] === undefined || a[i] === '') && def !== undefined) return def
+  return toNumber(scalar(a[i]))
+}
+
+function int(a: Val[], i: number, def?: number): number {
+  return Math.trunc(num(a, i, def))
+}
+
+function str(a: Val[], i: number, def = ''): string {
+  if (a[i] === undefined) return def
+  return toText(scalar(a[i]))
+}
+
+function bool(a: Val[], i: number, def: boolean): boolean {
+  if (a[i] === undefined || a[i] === '') return def
+  return toBoolean(scalar(a[i]))
+}
+
+function matrix(v: Val | undefined): Matrix {
+  if (v instanceof Matrix) return v
+  if (v instanceof FormulaError) throw v
+  return Matrix.of([[v === undefined ? null : v]])
+}
+
+/**
+ * Числа из аргументов по правилам SUM: в ссылках и массивах текст/логика/пустые
+ * пропускаются, в литералах — приводятся. Ошибки пробрасываются.
+ */
+function nums(args: Val[], countLogical = false): number[] {
   const out: number[] = []
-  for (const arg of args) {
-    for (const v of arg) {
-      if (typeof v === 'number') {
-        out.push(v)
-      } else if (typeof v === 'boolean') {
-        out.push(v ? 1 : 0)
-      } else if (typeof v === 'string' && v.trim() !== '') {
-        const n = Number(v)
-        if (!Number.isNaN(n)) {
-          out.push(n)
-        }
+  for (const a of args) {
+    if (a instanceof FormulaError) throw a
+    if (a instanceof Matrix) {
+      for (const v of a.values()) {
+        if (v instanceof FormulaError) throw v
+        if (typeof v === 'number') out.push(v)
+        else if (countLogical && typeof v === 'boolean') out.push(v ? 1 : 0)
       }
+    } else if (a !== null && a !== '') {
+      out.push(toNumber(a))
     }
   }
   return out
 }
 
-/** Числа из одного аргумента (диапазона). */
-function colNums(arg: FormulaValue[] | undefined): number[] {
-  return arg ? nums([arg]) : []
-}
-
-/** Все значения плоско. */
-function flat(args: FormulaValue[][]): FormulaValue[] {
-  return args.flat()
-}
-
-function first(arg: FormulaValue[] | undefined): FormulaValue {
-  return arg && arg.length ? arg[0] : ''
-}
-
-function num(args: FormulaValue[][], i: number, def?: number): number {
-  const arg = args[i]
-  if ((!arg || arg.length === 0) && def !== undefined) {
-    return def
+/** Все значения аргументов плоско (ошибки остаются значениями). */
+function flat(args: Val[]): CellValue[] {
+  const out: CellValue[] = []
+  for (const a of args) {
+    if (a instanceof Matrix) out.push(...a.values())
+    else out.push(a)
   }
-  return toNumber(first(arg))
-}
-
-function str(args: FormulaValue[][], i: number): string {
-  return toText(first(args[i]))
+  return out
 }
 
 function sum(xs: number[]): number {
-  return xs.reduce((a, b) => a + b, 0)
+  let s = 0
+  for (const x of xs) s += x
+  return s
 }
 
 function mean(xs: number[]): number {
-  return xs.length ? sum(xs) / xs.length : 0
+  if (!xs.length) throw new FormulaError('DIV/0', 'No numbers')
+  return sum(xs) / xs.length
 }
 
 function variance(xs: number[], population: boolean): number {
   const n = xs.length
-  if (n < (population ? 1 : 2)) {
-    throw new FormulaError('DIV/0', 'Not enough data')
-  }
-  const m = mean(xs)
-  const ss = xs.reduce((a, x) => a + (x - m) * (x - m), 0)
+  if (n < (population ? 1 : 2)) throw new FormulaError('DIV/0', 'Not enough data')
+  const m = sum(xs) / n
+  let ss = 0
+  for (const x of xs) ss += (x - m) * (x - m)
   return ss / (population ? n : n - 1)
-}
-
-function correl(xs: number[], ys: number[]): number {
-  const n = Math.min(xs.length, ys.length)
-  if (n === 0) {
-    throw new FormulaError('DIV/0', 'Empty range')
-  }
-  let sx = 0; let sy = 0; let sxy = 0; let sx2 = 0; let sy2 = 0
-  for (let i = 0; i < n; i++) {
-    sx += xs[i]; sy += ys[i]
-    sxy += xs[i] * ys[i]
-    sx2 += xs[i] * xs[i]; sy2 += ys[i] * ys[i]
-  }
-  const den = Math.sqrt((n * sx2 - sx * sx) * (n * sy2 - sy * sy))
-  if (den === 0) {
-    throw new FormulaError('DIV/0', 'Zero variance')
-  }
-  return (n * sxy - sx * sy) / den
-}
-
-function factorial(n: number): number {
-  const k = Math.floor(n)
-  if (k < 0) {
-    throw new FormulaError('VALUE', 'FACT of negative')
-  }
-  let res = 1
-  for (let i = 2; i <= k; i++) {
-    res *= i
-  }
-  return res
-}
-
-function gcd2(a: number, b: number): number {
-  a = Math.abs(Math.floor(a)); b = Math.abs(Math.floor(b))
-  while (b) {
-    [a, b] = [b, a % b]
-  }
-  return a
 }
 
 function roundTo(x: number, digits: number): number {
   const f = Math.pow(10, digits)
-  return Math.round((x + Number.EPSILON) * f) / f
+  const v = Math.abs(x) * f
+  // поправка на представление: 2.675 -> 2.68 как в Excel
+  const r = Math.round(v + 1e-9 * Math.max(1, v)) / f
+  return x < 0 ? -r : r
 }
 
-function reg(fns: FormulaFunction[]): Record<string, FormulaFunction> {
-  const map: Record<string, FormulaFunction> = {}
-  for (const f of fns) {
-    map[f.name] = f
+function factorial(n: number): number {
+  const k = Math.floor(n)
+  if (k < 0) throw new FormulaError('NUM', 'FACT of negative')
+  let res = 1
+  for (let i = 2; i <= k; i++) res *= i
+  return res
+}
+
+function gcd2(a: number, b: number): number {
+  a = Math.abs(Math.floor(a))
+  b = Math.abs(Math.floor(b))
+  while (b) [a, b] = [b, a % b]
+  return a
+}
+
+function percentile(xs: number[], k: number, exclusive = false): number {
+  const s = xs.slice().sort((x, y) => x - y)
+  const n = s.length
+  if (!n || k < 0 || k > 1) throw new FormulaError('NUM')
+  let pos: number
+  if (exclusive) {
+    pos = k * (n + 1) - 1
+    if (pos < 0 || pos > n - 1) throw new FormulaError('NUM')
+  } else {
+    pos = k * (n - 1)
   }
+  const lo = Math.floor(pos)
+  const hi = Math.ceil(pos)
+  return s[lo] + (s[hi] - s[lo]) * (pos - lo)
+}
+
+// ---------------- критерии COUNTIF/SUMIF ----------------
+
+type Criterion = (v: CellValue) => boolean
+
+function wildcardRegex(pattern: string): RegExp {
+  let re = ''
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]
+    if (ch === '~' && i + 1 < pattern.length) {
+      re += pattern[++i].replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    } else if (ch === '*') {
+      re += '.*'
+    } else if (ch === '?') {
+      re += '.'
+    } else {
+      re += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    }
+  }
+  return new RegExp(`^${re}$`, 'i')
+}
+
+export function makeCriterion(c: Scalar): Criterion {
+  if (typeof c === 'number' || typeof c === 'boolean') {
+    return v => v === c || (typeof v === 'string' && v.trim() !== '' && Number(v) === c)
+  }
+  const text = c === null ? '' : c
+  const m = /^(<=|>=|<>|=|<|>)?(.*)$/s.exec(text)!
+  const op = m[1] || '='
+  const operand = m[2]
+  const n = operand.trim() !== '' && !Number.isNaN(Number(operand)) ? Number(operand)
+    : parseDateText(operand)
+  if (n !== null) {
+    return v => {
+      if (v instanceof FormulaError) return false
+      let x: number | null = typeof v === 'number' ? v : null
+      if (typeof v === 'string' && v.trim() !== '' && !Number.isNaN(Number(v))) x = Number(v)
+      if (x === null) return op === '<>'
+      switch (op) {
+        case '=': return x === n
+        case '<>': return x !== n
+        case '<': return x < n
+        case '>': return x > n
+        case '<=': return x <= n
+        default: return x >= n
+      }
+    }
+  }
+  if (op === '=' || op === '<>') {
+    if (operand === '') {
+      // "=" — пустые, "<>" — непустые
+      return op === '='
+        ? v => v === null || v === ''
+        : v => !(v === null || v === '')
+    }
+    const re = wildcardRegex(operand)
+    return op === '='
+      ? v => !(v instanceof FormulaError) && re.test(v === null ? '' : toText(v))
+      : v => v instanceof FormulaError || !re.test(v === null ? '' : toText(v))
+  }
+  // текстовые < > сравниваются лексикографически
+  return v => {
+    if (typeof v !== 'string') return false
+    const cmp = compareValues(v, operand)
+    switch (op) {
+      case '<': return cmp < 0
+      case '>': return cmp > 0
+      case '<=': return cmp <= 0
+      default: return cmp >= 0
+    }
+  }
+}
+
+/** Индексы ячеек, проходящих все пары (диапазон, критерий). */
+function matchIfs(pairs: Array<[Val, Val]>): {rows: number; cols: number; ok: boolean[]} {
+  const first = matrix(pairs[0][0])
+  const ok = new Array(first.rows * first.cols).fill(true)
+  for (const [rangeV, critV] of pairs) {
+    const range = matrix(rangeV)
+    if (range.rows !== first.rows || range.cols !== first.cols) {
+      throw new FormulaError('VALUE', 'Ranges differ in size')
+    }
+    const crit = makeCriterion(scalar(critV))
+    const vals = range.values()
+    for (let i = 0; i < vals.length; i++) {
+      if (ok[i] && !crit(vals[i])) ok[i] = false
+    }
+  }
+  return {rows: first.rows, cols: first.cols, ok}
+}
+
+function pickNums(range: Val, ok: boolean[]): number[] {
+  const vals = matrix(range).values()
+  const out: number[] = []
+  for (let i = 0; i < ok.length; i++) {
+    if (!ok[i]) continue
+    const v = vals[i]
+    if (v instanceof FormulaError) throw v
+    if (typeof v === 'number') out.push(v)
+  }
+  return out
+}
+
+function ifsPairs(a: Val[], start: number): Array<[Val, Val]> {
+  const pairs: Array<[Val, Val]> = []
+  for (let i = start; i + 1 < a.length; i += 2) pairs.push([a[i], a[i + 1]])
+  if (!pairs.length) throw new FormulaError('VALUE', 'No criteria')
+  return pairs
+}
+
+// ---------------- поиск ----------------
+
+function eqLookup(a: CellValue, b: Scalar): boolean {
+  if (a instanceof FormulaError) return false
+  if (typeof b === 'string' && /[*?~]/.test(b) && typeof a === 'string') {
+    return wildcardRegex(b).test(a)
+  }
+  if (a === null) return b === '' || b === null
+  try {
+    return compareValues(a, b) === 0 && typeof a === typeof b
+  } catch {
+    return false
+  }
+}
+
+/** Позиция в векторе: exact (0), меньше-или-равно (1, отсортировано), больше-или-равно (-1). */
+function lookupIndex(vec: CellValue[], value: Scalar, mode: number): number {
+  if (mode === 0) {
+    return vec.findIndex(v => eqLookup(v, value))
+  }
+  let best = -1
+  for (let i = 0; i < vec.length; i++) {
+    const v = vec[i]
+    if (v === null || v instanceof FormulaError) continue
+    if ((typeof v === 'string') !== (typeof value === 'string')) continue
+    const c = compareValues(v, value)
+    if (mode > 0) {
+      if (c <= 0) best = i
+      else break // отсортированный вектор: дальше только больше
+    } else if (c >= 0) {
+      best = i
+    } else {
+      break
+    }
+  }
+  return best
+}
+
+/** XLOOKUP: точное совпадение с запасными режимами 0/-1/1/2. */
+function xlookupIndex(vec: CellValue[], value: Scalar, matchMode: number, reverse: boolean): number {
+  const order = vec.map((_, i) => i)
+  if (reverse) order.reverse()
+  const re = matchMode === 2 && typeof value === 'string' ? wildcardRegex(value) : null
+  let near = -1
+  let nearV: CellValue = null
+  for (const i of order) {
+    const v = vec[i]
+    if (v instanceof FormulaError || v === null) continue
+    if (re) {
+      if (typeof v === 'string' && re.test(v)) return i
+      continue
+    }
+    const c = (() => {
+      try {
+        return compareValues(v, value)
+      } catch {
+        return NaN
+      }
+    })()
+    if (c === 0 && typeof v === typeof value) return i
+    if (matchMode === -1 && c < 0 && (near < 0 || compareValues(v, nearV) > 0)) {
+      near = i
+      nearV = v
+    }
+    if (matchMode === 1 && c > 0 && (near < 0 || compareValues(v, nearV) < 0)) {
+      near = i
+      nearV = v
+    }
+  }
+  return near
+}
+
+// ---------------- даты ----------------
+
+function serial(a: Val[], i: number): number {
+  const v = scalar(a[i])
+  if (typeof v === 'string') {
+    const d = parseDateText(v)
+    if (d === null) throw new FormulaError('VALUE', 'Not a date')
+    return d
+  }
+  const n = toNumber(v)
+  if (n < 0) throw new FormulaError('NUM')
+  return n
+}
+
+function addMonths(s: number, months: number, endOfMonth: boolean): number {
+  const p = serialToParts(s)
+  const total = p.y * 12 + (p.m - 1) + months
+  const y = Math.floor(total / 12)
+  const m = total % 12 + 1
+  const last = new Date(Date.UTC(y, m, 0)).getUTCDate()
+  return dateToSerial(y, m, endOfMonth ? last : Math.min(p.d, last))
+}
+
+function isWeekend(s: number): boolean {
+  const dow = serialToParts(s).dow
+  return dow === 0 || dow === 6
+}
+
+function holidaySet(v: Val | undefined): Set<number> {
+  if (v === undefined) return new Set()
+  return new Set(nums([v]).map(Math.floor))
+}
+
+// ---------------- финансы ----------------
+
+function pmt(rate: number, nper: number, pv: number, fv = 0, type = 0): number {
+  if (rate === 0) return -(pv + fv) / nper
+  const f = Math.pow(1 + rate, nper)
+  return -(rate * (fv + pv * f)) / ((1 + rate * type) * (f - 1))
+}
+
+// ---------------- реестр ----------------
+
+const reg = (fns: FormulaFunction[]): Record<string, FormulaFunction> => {
+  const map: Record<string, FormulaFunction> = {}
+  for (const f of fns) map[f.name] = f
   return map
 }
 
-// --- Реестр функций ---
+const ignoreErr = <T>(f: () => T, fallback: T): T => {
+  try {
+    return f()
+  } catch (e) {
+    if (e instanceof FormulaError) return fallback
+    throw e
+  }
+}
+
+/** Вычисляет ленивый аргумент и ловит ошибку как значение. */
+function tryArg(ctx: CallContext, node: Node | undefined): Val {
+  if (!node) return null
+  try {
+    const v = ctx.arg(node)
+    if (v instanceof Matrix && v.rows === 1 && v.cols === 1) {
+      return v.get(0, 0)
+    }
+    return v
+  } catch (e) {
+    if (e instanceof FormulaError) return e
+    throw e
+  }
+}
+
+function isErr(v: Val): boolean {
+  const x = v instanceof Matrix && v.rows * v.cols === 1 ? v.get(0, 0) : v
+  return x instanceof FormulaError
+}
+
+function subtotal(code: number, args: Val[]): number {
+  const xs = nums(args)
+  switch (code % 100) {
+    case 1: return mean(xs)
+    case 2: return xs.length
+    case 3: return flat(args).filter(v => v !== null && v !== '').length
+    case 4: return xs.length ? Math.max(...xs) : 0
+    case 5: return xs.length ? Math.min(...xs) : 0
+    case 6: return xs.reduce((p, x) => p * x, 1)
+    case 7: return Math.sqrt(variance(xs, false))
+    case 8: return Math.sqrt(variance(xs, true))
+    case 9: return sum(xs)
+    case 10: return variance(xs, false)
+    case 11: return variance(xs, true)
+    default: throw new FormulaError('VALUE', 'Bad SUBTOTAL code')
+  }
+}
 
 export const FUNCTIONS: Record<string, FormulaFunction> = reg([
   // ===== Математические =====
-  {name: 'SUM', category: 'math', description: 'Сумма всех чисел', syntax: 'SUM(число1; [число2]; …)', apply: a => sum(nums(a))},
-  {name: 'PRODUCT', category: 'math', description: 'Произведение чисел', syntax: 'PRODUCT(число1; …)', apply: a => nums(a).reduce((x, y) => x * y, 1)},
-  {name: 'ABS', category: 'math', description: 'Модуль числа', syntax: 'ABS(число)', apply: a => Math.abs(num(a, 0))},
-  {name: 'SIGN', category: 'math', description: 'Знак числа (-1, 0, 1)', syntax: 'SIGN(число)', apply: a => Math.sign(num(a, 0))},
-  {name: 'SQRT', category: 'math', description: 'Квадратный корень', syntax: 'SQRT(число)', apply: a => Math.sqrt(num(a, 0))},
-  {name: 'POWER', category: 'math', description: 'Возведение в степень', syntax: 'POWER(основание; степень)', apply: a => Math.pow(num(a, 0), num(a, 1))},
-  {name: 'EXP', category: 'math', description: 'e в степени', syntax: 'EXP(число)', apply: a => Math.exp(num(a, 0))},
-  {name: 'LN', category: 'math', description: 'Натуральный логарифм', syntax: 'LN(число)', apply: a => Math.log(num(a, 0))},
-  {name: 'LOG', category: 'math', description: 'Логарифм по основанию (по умолч. 10)', syntax: 'LOG(число; [основание])', apply: a => Math.log(num(a, 0)) / Math.log(num(a, 1, 10))},
-  {name: 'LOG10', category: 'math', description: 'Десятичный логарифм', syntax: 'LOG10(число)', apply: a => Math.log10(num(a, 0))},
-  {name: 'MOD', category: 'math', description: 'Остаток от деления', syntax: 'MOD(число; делитель)', apply: a => {
+  {name: 'SUM', category: 'math', syntax: 'SUM(number1, [number2], …)', returns: 'pass', passArgs: [0], apply: a => sum(nums(a))},
+  {name: 'PRODUCT', category: 'math', syntax: 'PRODUCT(number1, …)', apply: a => nums(a).reduce((x, y) => x * y, 1)},
+  {name: 'ABS', category: 'math', syntax: 'ABS(number)', apply: a => Math.abs(num(a, 0))},
+  {name: 'SIGN', category: 'math', syntax: 'SIGN(number)', apply: a => Math.sign(num(a, 0))},
+  {name: 'SQRT', category: 'math', syntax: 'SQRT(number)', apply: a => {
+    const x = num(a, 0)
+    if (x < 0) throw new FormulaError('NUM')
+    return Math.sqrt(x)
+  }},
+  {name: 'POWER', category: 'math', syntax: 'POWER(number, power)', apply: a => Math.pow(num(a, 0), num(a, 1))},
+  {name: 'EXP', category: 'math', syntax: 'EXP(number)', apply: a => Math.exp(num(a, 0))},
+  {name: 'LN', category: 'math', syntax: 'LN(number)', apply: a => {
+    const x = num(a, 0)
+    if (x <= 0) throw new FormulaError('NUM')
+    return Math.log(x)
+  }},
+  {name: 'LOG', category: 'math', syntax: 'LOG(number, [base])', apply: a => {
+    const x = num(a, 0)
+    if (x <= 0) throw new FormulaError('NUM')
+    return Math.log(x) / Math.log(num(a, 1, 10))
+  }},
+  {name: 'LOG10', category: 'math', syntax: 'LOG10(number)', apply: a => Math.log10(num(a, 0))},
+  {name: 'MOD', category: 'math', syntax: 'MOD(number, divisor)', apply: a => {
+    const n = num(a, 0)
     const d = num(a, 1)
-    if (d === 0) {
-      throw new FormulaError('DIV/0', 'mod by zero')
-    }
-    return num(a, 0) % d
+    if (d === 0) throw new FormulaError('DIV/0')
+    return n - d * Math.floor(n / d) // знак делителя, как в Excel
   }},
-  {name: 'INT', category: 'math', description: 'Округление вниз до целого', syntax: 'INT(число)', apply: a => Math.floor(num(a, 0))},
-  {name: 'TRUNC', category: 'math', description: 'Отбрасывание дробной части', syntax: 'TRUNC(число)', apply: a => Math.trunc(num(a, 0))},
-  {name: 'ROUND', category: 'math', description: 'Округление до N знаков', syntax: 'ROUND(число; знаки)', apply: a => roundTo(num(a, 0), num(a, 1, 0))},
-  {name: 'ROUNDUP', category: 'math', description: 'Округление вверх', syntax: 'ROUNDUP(число; знаки)', apply: a => {
-    const f = Math.pow(10, num(a, 1, 0)); const x = num(a, 0)
-    return (x < 0 ? -Math.ceil(-x * f) : Math.ceil(x * f)) / f
+  {name: 'QUOTIENT', category: 'math', syntax: 'QUOTIENT(numerator, denominator)', apply: a => {
+    const d = num(a, 1)
+    if (d === 0) throw new FormulaError('DIV/0')
+    return Math.trunc(num(a, 0) / d)
   }},
-  {name: 'ROUNDDOWN', category: 'math', description: 'Округление вниз', syntax: 'ROUNDDOWN(число; знаки)', apply: a => {
-    const f = Math.pow(10, num(a, 1, 0)); const x = num(a, 0)
-    return Math.trunc(x * f) / f
+  {name: 'INT', category: 'math', syntax: 'INT(number)', apply: a => Math.floor(num(a, 0))},
+  {name: 'TRUNC', category: 'math', syntax: 'TRUNC(number, [digits])', apply: a => {
+    const f = Math.pow(10, int(a, 1, 0))
+    return Math.trunc(num(a, 0) * f) / f
   }},
-  {name: 'CEILING', category: 'math', description: 'Округление вверх до кратного', syntax: 'CEILING(число; [точность])', apply: a => {
+  {name: 'ROUND', category: 'math', syntax: 'ROUND(number, digits)', returns: 'pass', passArgs: [0], apply: a => roundTo(num(a, 0), int(a, 1, 0))},
+  {name: 'ROUNDUP', category: 'math', syntax: 'ROUNDUP(number, digits)', apply: a => {
+    const f = Math.pow(10, int(a, 1, 0))
+    const x = num(a, 0)
+    const v = Math.ceil(Math.abs(x) * f - 1e-9) / f
+    return x < 0 ? -v : v
+  }},
+  {name: 'ROUNDDOWN', category: 'math', syntax: 'ROUNDDOWN(number, digits)', apply: a => {
+    const f = Math.pow(10, int(a, 1, 0))
+    return Math.trunc(num(a, 0) * f + (num(a, 0) >= 0 ? 1e-9 : -1e-9)) / f
+  }},
+  {name: 'MROUND', category: 'math', syntax: 'MROUND(number, multiple)', apply: a => {
+    const m = num(a, 1)
+    return m === 0 ? 0 : Math.round(num(a, 0) / m) * m
+  }},
+  {name: 'CEILING', category: 'math', syntax: 'CEILING(number, [significance])', apply: a => {
     const s = num(a, 1, 1)
     return s === 0 ? 0 : Math.ceil(num(a, 0) / s) * s
   }},
-  {name: 'FLOOR', category: 'math', description: 'Округление вниз до кратного', syntax: 'FLOOR(число; [точность])', apply: a => {
+  {name: 'CEILING.MATH', category: 'math', syntax: 'CEILING.MATH(number, [significance])', apply: a => {
+    const s = Math.abs(num(a, 1, 1))
+    return s === 0 ? 0 : Math.ceil(num(a, 0) / s) * s
+  }},
+  {name: 'FLOOR', category: 'math', syntax: 'FLOOR(number, [significance])', apply: a => {
     const s = num(a, 1, 1)
     return s === 0 ? 0 : Math.floor(num(a, 0) / s) * s
   }},
-  {name: 'PI', category: 'math', description: 'Число π', syntax: 'PI()', apply: () => Math.PI},
-  {name: 'DEGREES', category: 'math', description: 'Радианы → градусы', syntax: 'DEGREES(угол)', apply: a => num(a, 0) * 180 / Math.PI},
-  {name: 'RADIANS', category: 'math', description: 'Градусы → радианы', syntax: 'RADIANS(угол)', apply: a => num(a, 0) * Math.PI / 180},
-  {name: 'SIN', category: 'math', description: 'Синус (радианы)', syntax: 'SIN(угол)', apply: a => Math.sin(num(a, 0))},
-  {name: 'COS', category: 'math', description: 'Косинус (радианы)', syntax: 'COS(угол)', apply: a => Math.cos(num(a, 0))},
-  {name: 'TAN', category: 'math', description: 'Тангенс (радианы)', syntax: 'TAN(угол)', apply: a => Math.tan(num(a, 0))},
-  {name: 'ASIN', category: 'math', description: 'Арксинус', syntax: 'ASIN(число)', apply: a => Math.asin(num(a, 0))},
-  {name: 'ACOS', category: 'math', description: 'Арккосинус', syntax: 'ACOS(число)', apply: a => Math.acos(num(a, 0))},
-  {name: 'ATAN', category: 'math', description: 'Арктангенс', syntax: 'ATAN(число)', apply: a => Math.atan(num(a, 0))},
-  {name: 'ATAN2', category: 'math', description: 'Арктангенс по координатам', syntax: 'ATAN2(x; y)', apply: a => Math.atan2(num(a, 1), num(a, 0))},
-  {name: 'FACT', category: 'math', description: 'Факториал', syntax: 'FACT(число)', apply: a => factorial(num(a, 0))},
-  {name: 'GCD', category: 'math', description: 'Наибольший общий делитель', syntax: 'GCD(число1; …)', apply: a => nums(a).reduce((x, y) => gcd2(x, y), 0)},
-  {name: 'LCM', category: 'math', description: 'Наименьшее общее кратное', syntax: 'LCM(число1; …)', apply: a => nums(a).reduce((x, y) => (x === 0 || y === 0 ? 0 : Math.abs(x * y) / gcd2(x, y)), 1)},
-  {name: 'SUMSQ', category: 'math', description: 'Сумма квадратов', syntax: 'SUMSQ(число1; …)', apply: a => sum(nums(a).map(x => x * x))},
-  {name: 'SUMPRODUCT', category: 'math', description: 'Сумма произведений двух диапазонов', syntax: 'SUMPRODUCT(диап1; диап2)', apply: a => {
-    const xs = colNums(a[0]); const ys = colNums(a[1])
-    const n = Math.min(xs.length, ys.length)
+  {name: 'FLOOR.MATH', category: 'math', syntax: 'FLOOR.MATH(number, [significance])', apply: a => {
+    const s = Math.abs(num(a, 1, 1))
+    return s === 0 ? 0 : Math.floor(num(a, 0) / s) * s
+  }},
+  {name: 'EVEN', category: 'math', syntax: 'EVEN(number)', apply: a => {
+    const x = num(a, 0)
+    const v = Math.ceil(Math.abs(x) / 2) * 2
+    return x < 0 ? -v : v
+  }},
+  {name: 'ODD', category: 'math', syntax: 'ODD(number)', apply: a => {
+    const x = num(a, 0)
+    let v = Math.ceil(Math.abs(x))
+    if (v % 2 === 0) v++
+    return x < 0 ? -v : v
+  }},
+  {name: 'PI', category: 'math', syntax: 'PI()', apply: () => Math.PI},
+  {name: 'RAND', category: 'math', syntax: 'RAND()', apply: () => Math.random()},
+  {name: 'RANDBETWEEN', category: 'math', syntax: 'RANDBETWEEN(bottom, top)', apply: a => {
+    const lo = Math.ceil(num(a, 0))
+    const hi = Math.floor(num(a, 1))
+    if (hi < lo) throw new FormulaError('NUM')
+    return lo + Math.floor(Math.random() * (hi - lo + 1))
+  }},
+  {name: 'DEGREES', category: 'math', syntax: 'DEGREES(angle)', apply: a => num(a, 0) * 180 / Math.PI},
+  {name: 'RADIANS', category: 'math', syntax: 'RADIANS(angle)', apply: a => num(a, 0) * Math.PI / 180},
+  {name: 'SIN', category: 'math', syntax: 'SIN(number)', apply: a => Math.sin(num(a, 0))},
+  {name: 'COS', category: 'math', syntax: 'COS(number)', apply: a => Math.cos(num(a, 0))},
+  {name: 'TAN', category: 'math', syntax: 'TAN(number)', apply: a => Math.tan(num(a, 0))},
+  {name: 'ASIN', category: 'math', syntax: 'ASIN(number)', apply: a => Math.asin(num(a, 0))},
+  {name: 'ACOS', category: 'math', syntax: 'ACOS(number)', apply: a => Math.acos(num(a, 0))},
+  {name: 'ATAN', category: 'math', syntax: 'ATAN(number)', apply: a => Math.atan(num(a, 0))},
+  {name: 'ATAN2', category: 'math', syntax: 'ATAN2(x, y)', apply: a => Math.atan2(num(a, 1), num(a, 0))},
+  {name: 'FACT', category: 'math', syntax: 'FACT(number)', apply: a => factorial(num(a, 0))},
+  {name: 'COMBIN', category: 'math', syntax: 'COMBIN(number, chosen)', apply: a => {
+    const n = int(a, 0)
+    const k = int(a, 1)
+    if (k > n || k < 0) throw new FormulaError('NUM')
+    return Math.round(factorial(n) / (factorial(k) * factorial(n - k)))
+  }},
+  {name: 'GCD', category: 'math', syntax: 'GCD(number1, …)', apply: a => nums(a).reduce((x, y) => gcd2(x, y), 0)},
+  {name: 'LCM', category: 'math', syntax: 'LCM(number1, …)', apply: a => nums(a).reduce((x, y) => (x === 0 || y === 0 ? 0 : Math.abs(x * y) / gcd2(x, y)), 1)},
+  {name: 'SUMSQ', category: 'math', syntax: 'SUMSQ(number1, …)', apply: a => sum(nums(a).map(x => x * x))},
+  {name: 'SUMPRODUCT', category: 'math', syntax: 'SUMPRODUCT(array1, [array2], …)', apply: a => {
+    const ms = a.map(matrix)
+    const n = ms[0].rows * ms[0].cols
+    if (ms.some(m => m.rows * m.cols !== n)) throw new FormulaError('VALUE', 'Size mismatch')
+    const vals = ms.map(m => m.values())
     let s = 0
     for (let i = 0; i < n; i++) {
-      s += xs[i] * ys[i]
+      let p = 1
+      for (const v of vals) {
+        const x = v[i]
+        if (x instanceof FormulaError) throw x
+        p *= typeof x === 'number' ? x : typeof x === 'boolean' ? (x ? 1 : 0) : 0
+      }
+      s += p
     }
     return s
   }},
+  {name: 'SUMIF', category: 'math', syntax: 'SUMIF(range, criteria, [sum_range])', apply: a => {
+    const {ok} = matchIfs([[a[0], a[1]]])
+    return sum(pickNums(a[2] !== undefined ? a[2] : a[0], ok))
+  }},
+  {name: 'SUMIFS', category: 'math', syntax: 'SUMIFS(sum_range, range1, criteria1, …)', apply: a => {
+    const {ok} = matchIfs(ifsPairs(a, 1))
+    return sum(pickNums(a[0], ok))
+  }},
+  {name: 'SUBTOTAL', category: 'math', syntax: 'SUBTOTAL(function_num, ref1, …)', apply: a => subtotal(int(a, 0), a.slice(1))},
 
-  // ===== Статистические / вышмат =====
-  {name: 'AVERAGE', category: 'stat', description: 'Среднее арифметическое', syntax: 'AVERAGE(число1; …)', apply: a => mean(nums(a))},
-  {name: 'AVG', category: 'stat', description: 'Среднее (алиас AVERAGE)', syntax: 'AVG(число1; …)', apply: a => mean(nums(a))},
-  {name: 'MIN', category: 'stat', description: 'Минимум', syntax: 'MIN(число1; …)', apply: a => {
+  // ===== Статистические =====
+  {name: 'AVERAGE', category: 'stat', syntax: 'AVERAGE(number1, …)', returns: 'pass', passArgs: [0], apply: a => mean(nums(a))},
+  {name: 'AVG', category: 'stat', syntax: 'AVG(number1, …)', apply: a => mean(nums(a))},
+  {name: 'AVERAGEA', category: 'stat', syntax: 'AVERAGEA(value1, …)', apply: a => {
+    const vals = flat(a).filter(v => v !== null)
+    return mean(vals.map(v => (typeof v === 'number' ? v : v === true ? 1 : 0)))
+  }},
+  {name: 'AVERAGEIF', category: 'stat', syntax: 'AVERAGEIF(range, criteria, [average_range])', apply: a => {
+    const {ok} = matchIfs([[a[0], a[1]]])
+    return mean(pickNums(a[2] !== undefined ? a[2] : a[0], ok))
+  }},
+  {name: 'AVERAGEIFS', category: 'stat', syntax: 'AVERAGEIFS(average_range, range1, criteria1, …)', apply: a => {
+    const {ok} = matchIfs(ifsPairs(a, 1))
+    return mean(pickNums(a[0], ok))
+  }},
+  {name: 'MIN', category: 'stat', syntax: 'MIN(number1, …)', returns: 'pass', passArgs: [0], apply: a => {
     const xs = nums(a)
     return xs.length ? Math.min(...xs) : 0
   }},
-  {name: 'MAX', category: 'stat', description: 'Максимум', syntax: 'MAX(число1; …)', apply: a => {
+  {name: 'MAX', category: 'stat', syntax: 'MAX(number1, …)', returns: 'pass', passArgs: [0], apply: a => {
     const xs = nums(a)
     return xs.length ? Math.max(...xs) : 0
   }},
-  {name: 'COUNT', category: 'stat', description: 'Количество чисел', syntax: 'COUNT(значение1; …)', apply: a => nums(a).length},
-  {name: 'COUNTA', category: 'stat', description: 'Количество непустых значений', syntax: 'COUNTA(значение1; …)', apply: a => flat(a).filter(v => !(typeof v === 'string' && v === '')).length},
-  {name: 'MEDIAN', category: 'stat', description: 'Медиана', syntax: 'MEDIAN(число1; …)', apply: a => {
-    const xs = nums(a).slice().sort((x, y) => x - y)
-    if (!xs.length) {
-      return 0
+  {name: 'MINIFS', category: 'stat', syntax: 'MINIFS(min_range, range1, criteria1, …)', apply: a => {
+    const xs = pickNums(a[0], matchIfs(ifsPairs(a, 1)).ok)
+    return xs.length ? Math.min(...xs) : 0
+  }},
+  {name: 'MAXIFS', category: 'stat', syntax: 'MAXIFS(max_range, range1, criteria1, …)', apply: a => {
+    const xs = pickNums(a[0], matchIfs(ifsPairs(a, 1)).ok)
+    return xs.length ? Math.max(...xs) : 0
+  }},
+  {name: 'COUNT', category: 'stat', syntax: 'COUNT(value1, …)', apply: a => {
+    let n = 0
+    for (const v of a) {
+      if (v instanceof Matrix) {
+        for (const x of v.values()) if (typeof x === 'number') n++
+      } else if (typeof v === 'number' || (typeof v === 'string' && v !== '' && !Number.isNaN(Number(v)))) {
+        n++
+      } else if (typeof v === 'boolean') {
+        n++
+      }
     }
+    return n
+  }},
+  {name: 'COUNTA', category: 'stat', syntax: 'COUNTA(value1, …)', apply: a => flat(a).filter(v => v !== null && v !== '').length},
+  {name: 'COUNTBLANK', category: 'stat', syntax: 'COUNTBLANK(range)', apply: a => flat(a).filter(v => v === null || v === '').length},
+  {name: 'COUNTIF', category: 'stat', syntax: 'COUNTIF(range, criteria)', apply: a => matchIfs([[a[0], a[1]]]).ok.filter(Boolean).length},
+  {name: 'COUNTIFS', category: 'stat', syntax: 'COUNTIFS(range1, criteria1, …)', apply: a => matchIfs(ifsPairs(a, 0)).ok.filter(Boolean).length},
+  {name: 'MEDIAN', category: 'stat', syntax: 'MEDIAN(number1, …)', apply: a => {
+    const xs = nums(a).sort((x, y) => x - y)
+    if (!xs.length) throw new FormulaError('NUM')
     const mid = Math.floor(xs.length / 2)
     return xs.length % 2 ? xs[mid] : (xs[mid - 1] + xs[mid]) / 2
   }},
-  {name: 'MODE', category: 'stat', description: 'Наиболее частое значение', syntax: 'MODE(число1; …)', apply: a => {
+  {name: 'MODE', category: 'stat', syntax: 'MODE(number1, …)', apply: a => {
     const xs = nums(a)
     const counts = new Map<number, number>()
-    let best = xs[0] ?? 0; let bestC = 0
+    let best = NaN
+    let bestC = 1
     for (const x of xs) {
       const c = (counts.get(x) || 0) + 1
       counts.set(x, c)
       if (c > bestC) {
-        bestC = c; best = x
+        bestC = c
+        best = x
       }
     }
+    if (Number.isNaN(best)) throw new FormulaError('NA')
     return best
   }},
-  {name: 'STDEV', category: 'stat', description: 'Стандартное отклонение (выборка)', syntax: 'STDEV(число1; …)', apply: a => Math.sqrt(variance(nums(a), false))},
-  {name: 'STDEVP', category: 'stat', description: 'Стандартное отклонение (ген. совокупность)', syntax: 'STDEVP(число1; …)', apply: a => Math.sqrt(variance(nums(a), true))},
-  {name: 'VAR', category: 'stat', description: 'Дисперсия (выборка)', syntax: 'VAR(число1; …)', apply: a => variance(nums(a), false)},
-  {name: 'VARP', category: 'stat', description: 'Дисперсия (ген. совокупность)', syntax: 'VARP(число1; …)', apply: a => variance(nums(a), true)},
-  {name: 'CORREL', category: 'stat', description: 'Коэффициент корреляции Пирсона', syntax: 'CORREL(диап1; диап2)', apply: a => correl(colNums(a[0]), colNums(a[1]))},
-  {name: 'GEOMEAN', category: 'stat', description: 'Среднее геометрическое', syntax: 'GEOMEAN(число1; …)', apply: a => {
-    const xs = nums(a)
-    if (!xs.length) {
-      return 0
+  {name: 'STDEV', category: 'stat', syntax: 'STDEV(number1, …)', apply: a => Math.sqrt(variance(nums(a), false))},
+  {name: 'STDEVP', category: 'stat', syntax: 'STDEVP(number1, …)', apply: a => Math.sqrt(variance(nums(a), true))},
+  {name: 'VAR', category: 'stat', syntax: 'VAR(number1, …)', apply: a => variance(nums(a), false)},
+  {name: 'VARP', category: 'stat', syntax: 'VARP(number1, …)', apply: a => variance(nums(a), true)},
+  {name: 'CORREL', category: 'stat', syntax: 'CORREL(array1, array2)', apply: a => {
+    const xs = matrix(a[0]).values()
+    const ys = matrix(a[1]).values()
+    const px: number[] = []
+    const py: number[] = []
+    for (let i = 0; i < Math.min(xs.length, ys.length); i++) {
+      if (typeof xs[i] === 'number' && typeof ys[i] === 'number') {
+        px.push(xs[i] as number)
+        py.push(ys[i] as number)
+      }
     }
-    return Math.pow(xs.reduce((p, x) => p * x, 1), 1 / xs.length)
+    const n = px.length
+    if (n < 2) throw new FormulaError('DIV/0')
+    const mx = sum(px) / n
+    const my = sum(py) / n
+    let sxy = 0
+    let sx = 0
+    let sy = 0
+    for (let i = 0; i < n; i++) {
+      sxy += (px[i] - mx) * (py[i] - my)
+      sx += (px[i] - mx) ** 2
+      sy += (py[i] - my) ** 2
+    }
+    if (sx === 0 || sy === 0) throw new FormulaError('DIV/0')
+    return sxy / Math.sqrt(sx * sy)
   }},
-  {name: 'RANK', category: 'stat', description: 'Ранг числа в диапазоне (по убыванию)', syntax: 'RANK(число; диапазон)', apply: a => {
-    const x = num(a, 0); const xs = colNums(a[1])
-    return 1 + xs.filter(v => v > x).length
+  {name: 'GEOMEAN', category: 'stat', syntax: 'GEOMEAN(number1, …)', apply: a => {
+    const xs = nums(a)
+    if (!xs.length || xs.some(x => x <= 0)) throw new FormulaError('NUM')
+    return Math.exp(sum(xs.map(Math.log)) / xs.length)
+  }},
+  {name: 'RANK', category: 'stat', syntax: 'RANK(number, ref, [order])', apply: a => {
+    const x = num(a, 0)
+    const xs = nums([a[1]])
+    if (!xs.includes(x)) throw new FormulaError('NA')
+    const asc = num(a, 2, 0) !== 0
+    return 1 + xs.filter(v => (asc ? v < x : v > x)).length
+  }},
+  {name: 'LARGE', category: 'stat', syntax: 'LARGE(array, k)', apply: a => {
+    const xs = nums([a[0]]).sort((x, y) => y - x)
+    const k = int(a, 1)
+    if (k < 1 || k > xs.length) throw new FormulaError('NUM')
+    return xs[k - 1]
+  }},
+  {name: 'SMALL', category: 'stat', syntax: 'SMALL(array, k)', apply: a => {
+    const xs = nums([a[0]]).sort((x, y) => x - y)
+    const k = int(a, 1)
+    if (k < 1 || k > xs.length) throw new FormulaError('NUM')
+    return xs[k - 1]
+  }},
+  {name: 'PERCENTILE', category: 'stat', syntax: 'PERCENTILE(array, k)', apply: a => percentile(nums([a[0]]), num(a, 1))},
+  {name: 'QUARTILE', category: 'stat', syntax: 'QUARTILE(array, quart)', apply: a => {
+    const q = int(a, 1)
+    if (q < 0 || q > 4) throw new FormulaError('NUM')
+    return percentile(nums([a[0]]), q / 4)
   }},
 
   // ===== Логические =====
-  {name: 'IF', category: 'logic', description: 'Условие: если ИСТИНА — одно, иначе другое', syntax: 'IF(условие; значение_да; значение_нет)', apply: a => toBoolean(first(a[0])) ? first(a[1]) : first(a[2])},
-  {name: 'AND', category: 'logic', description: 'ИСТИНА, если все аргументы истинны', syntax: 'AND(лог1; …)', apply: a => flat(a).every(v => toBoolean(v))},
-  {name: 'OR', category: 'logic', description: 'ИСТИНА, если хотя бы один истинен', syntax: 'OR(лог1; …)', apply: a => flat(a).some(v => toBoolean(v))},
-  {name: 'NOT', category: 'logic', description: 'Логическое отрицание', syntax: 'NOT(логическое)', apply: a => !toBoolean(first(a[0]))},
-  {name: 'XOR', category: 'logic', description: 'Исключающее ИЛИ', syntax: 'XOR(лог1; …)', apply: a => flat(a).filter(v => toBoolean(v)).length % 2 === 1},
-  {name: 'TRUE', category: 'logic', description: 'Логическая ИСТИНА', syntax: 'TRUE()', apply: () => true},
-  {name: 'FALSE', category: 'logic', description: 'Логическая ЛОЖЬ', syntax: 'FALSE()', apply: () => false},
+  {name: 'IF', category: 'logic', syntax: 'IF(condition, value_if_true, [value_if_false])', returns: 'pass', passArgs: [1, 2], lazy: (n, ctx) => {
+    const cond = toBoolean(scalar(ctx.arg(n[0])))
+    if (cond) return n[1] ? ctx.arg(n[1]) : true
+    return n[2] ? ctx.arg(n[2]) : false
+  }},
+  {name: 'IFS', category: 'logic', syntax: 'IFS(condition1, value1, [condition2, value2], …)', lazy: (n, ctx) => {
+    for (let i = 0; i + 1 < n.length; i += 2) {
+      if (toBoolean(scalar(ctx.arg(n[i])))) return ctx.arg(n[i + 1])
+    }
+    throw new FormulaError('NA')
+  }},
+  {name: 'IFERROR', category: 'logic', syntax: 'IFERROR(value, value_if_error)', returns: 'pass', passArgs: [0], lazy: (n, ctx) => {
+    const v = tryArg(ctx, n[0])
+    return isErr(v) ? ctx.arg(n[1]) : v
+  }},
+  {name: 'IFNA', category: 'logic', syntax: 'IFNA(value, value_if_na)', returns: 'pass', passArgs: [0], lazy: (n, ctx) => {
+    const v = tryArg(ctx, n[0])
+    const x = v instanceof Matrix ? v.get(0, 0) : v
+    return x instanceof FormulaError && x.code === 'NA' ? ctx.arg(n[1]) : v
+  }},
+  {name: 'SWITCH', category: 'logic', syntax: 'SWITCH(expression, value1, result1, …, [default])', lazy: (n, ctx) => {
+    const v = scalar(ctx.arg(n[0]))
+    let i = 1
+    for (; i + 1 < n.length; i += 2) {
+      if (compareValues(v, scalar(ctx.arg(n[i]))) === 0) return ctx.arg(n[i + 1])
+    }
+    if (i < n.length) return ctx.arg(n[i])
+    throw new FormulaError('NA')
+  }},
+  {name: 'CHOOSE', category: 'logic', syntax: 'CHOOSE(index, value1, value2, …)', lazy: (n, ctx) => {
+    const i = Math.trunc(toNumber(scalar(ctx.arg(n[0]))))
+    if (i < 1 || i >= n.length) throw new FormulaError('VALUE')
+    return ctx.arg(n[i])
+  }},
+  {name: 'AND', category: 'logic', syntax: 'AND(logical1, …)', apply: a => flat(a).filter(v => v !== null && v !== '').every(v => toBoolean(v))},
+  {name: 'OR', category: 'logic', syntax: 'OR(logical1, …)', apply: a => flat(a).filter(v => v !== null && v !== '').some(v => toBoolean(v))},
+  {name: 'NOT', category: 'logic', syntax: 'NOT(logical)', apply: a => !toBoolean(scalar(a[0]))},
+  {name: 'XOR', category: 'logic', syntax: 'XOR(logical1, …)', apply: a => flat(a).filter(v => v !== null && v !== '' && toBoolean(v)).length % 2 === 1},
+  {name: 'TRUE', category: 'logic', syntax: 'TRUE()', apply: () => true},
+  {name: 'FALSE', category: 'logic', syntax: 'FALSE()', apply: () => false},
 
   // ===== Текстовые =====
-  {name: 'CONCAT', category: 'text', description: 'Объединение текста', syntax: 'CONCAT(текст1; …)', apply: a => flat(a).map(toText).join('')},
-  {name: 'CONCATENATE', category: 'text', description: 'Объединение текста', syntax: 'CONCATENATE(текст1; …)', apply: a => flat(a).map(toText).join('')},
-  {name: 'LEN', category: 'text', description: 'Длина текста', syntax: 'LEN(текст)', apply: a => str(a, 0).length},
-  {name: 'UPPER', category: 'text', description: 'В верхний регистр', syntax: 'UPPER(текст)', apply: a => str(a, 0).toUpperCase()},
-  {name: 'LOWER', category: 'text', description: 'В нижний регистр', syntax: 'LOWER(текст)', apply: a => str(a, 0).toLowerCase()},
-  {name: 'TRIM', category: 'text', description: 'Убрать лишние пробелы', syntax: 'TRIM(текст)', apply: a => str(a, 0).trim().replace(/\s+/g, ' ')},
-  {name: 'LEFT', category: 'text', description: 'Левые N символов', syntax: 'LEFT(текст; [N])', apply: a => str(a, 0).slice(0, num(a, 1, 1))},
-  {name: 'RIGHT', category: 'text', description: 'Правые N символов', syntax: 'RIGHT(текст; [N])', apply: a => {
-    const n = num(a, 1, 1)
+  {name: 'CONCAT', category: 'text', syntax: 'CONCAT(text1, …)', apply: a => flat(a).map(toText).join('')},
+  {name: 'CONCATENATE', category: 'text', syntax: 'CONCATENATE(text1, …)', apply: a => a.map(v => toText(scalar(v))).join('')},
+  {name: 'TEXTJOIN', category: 'text', syntax: 'TEXTJOIN(delimiter, ignore_empty, text1, …)', apply: a => {
+    const sep = str(a, 0)
+    // совместимость со старым вариантом TEXTJOIN(разделитель; диапазон)
+    const hasFlag = a.length > 2 && !(a[1] instanceof Matrix)
+    const skip = hasFlag ? bool(a, 1, true) : true
+    return flat(a.slice(hasFlag ? 2 : 1)).map(toText).filter(s => !skip || s !== '').join(sep)
+  }},
+  {name: 'LEN', category: 'text', syntax: 'LEN(text)', apply: a => str(a, 0).length},
+  {name: 'UPPER', category: 'text', syntax: 'UPPER(text)', apply: a => str(a, 0).toUpperCase()},
+  {name: 'LOWER', category: 'text', syntax: 'LOWER(text)', apply: a => str(a, 0).toLowerCase()},
+  {name: 'PROPER', category: 'text', syntax: 'PROPER(text)', apply: a => str(a, 0).toLowerCase().replace(/(^|[^\p{L}])(\p{L})/gu, (_, p, c) => p + c.toUpperCase())},
+  {name: 'TRIM', category: 'text', syntax: 'TRIM(text)', apply: a => str(a, 0).trim().replace(/ +/g, ' ')},
+  {name: 'CLEAN', category: 'text', syntax: 'CLEAN(text)', apply: a => str(a, 0).replace(/[\x00-\x1f]/g, '')},
+  {name: 'LEFT', category: 'text', syntax: 'LEFT(text, [num_chars])', apply: a => str(a, 0).slice(0, Math.max(0, int(a, 1, 1)))},
+  {name: 'RIGHT', category: 'text', syntax: 'RIGHT(text, [num_chars])', apply: a => {
+    const n = int(a, 1, 1)
     return n <= 0 ? '' : str(a, 0).slice(-n)
   }},
-  {name: 'MID', category: 'text', description: 'Подстрока с позиции', syntax: 'MID(текст; начало; длина)', apply: a => str(a, 0).substr(num(a, 1) - 1, num(a, 2))},
-  {name: 'REPT', category: 'text', description: 'Повторить текст N раз', syntax: 'REPT(текст; N)', apply: a => str(a, 0).repeat(Math.max(0, Math.floor(num(a, 1))))},
-  {name: 'PROPER', category: 'text', description: 'Каждое слово с заглавной', syntax: 'PROPER(текст)', apply: a => str(a, 0).replace(/\b\w/g, c => c.toUpperCase())},
-  {name: 'EXACT', category: 'text', description: 'Точное совпадение текста', syntax: 'EXACT(текст1; текст2)', apply: a => str(a, 0) === str(a, 1)},
-  {name: 'FIND', category: 'text', description: 'Позиция подстроки (с учётом регистра)', syntax: 'FIND(искомое; текст; [нач])', apply: a => {
-    const pos = str(a, 1).indexOf(str(a, 0), num(a, 2, 1) - 1)
-    if (pos < 0) {
-      throw new FormulaError('VALUE', 'not found')
-    }
+  {name: 'MID', category: 'text', syntax: 'MID(text, start, num_chars)', apply: a => {
+    const s = int(a, 1)
+    if (s < 1) throw new FormulaError('VALUE')
+    return str(a, 0).substr(s - 1, Math.max(0, int(a, 2)))
+  }},
+  {name: 'REPT', category: 'text', syntax: 'REPT(text, times)', apply: a => str(a, 0).repeat(Math.max(0, int(a, 1)))},
+  {name: 'EXACT', category: 'text', syntax: 'EXACT(text1, text2)', apply: a => str(a, 0) === str(a, 1)},
+  {name: 'FIND', category: 'text', syntax: 'FIND(find_text, within_text, [start])', apply: a => {
+    const pos = str(a, 1).indexOf(str(a, 0), int(a, 2, 1) - 1)
+    if (pos < 0) throw new FormulaError('VALUE', 'not found')
     return pos + 1
   }},
-  {name: 'SUBSTITUTE', category: 'text', description: 'Замена подстроки', syntax: 'SUBSTITUTE(текст; старое; новое)', apply: a => str(a, 0).split(str(a, 1)).join(str(a, 2))},
-  {name: 'TEXTJOIN', category: 'text', description: 'Объединить с разделителем', syntax: 'TEXTJOIN(разделитель; диапазон)', apply: a => {
-    const sep = str(a, 0)
-    return a.slice(1).flat().map(toText).filter(s => s !== '').join(sep)
+  {name: 'SEARCH', category: 'text', syntax: 'SEARCH(find_text, within_text, [start])', apply: a => {
+    const text = str(a, 1)
+    const start = int(a, 2, 1) - 1
+    const re = new RegExp(wildcardRegex(str(a, 0)).source.slice(1, -1), 'i')
+    const m = re.exec(text.slice(start))
+    if (!m) throw new FormulaError('VALUE', 'not found')
+    return start + m.index + 1
+  }},
+  {name: 'SUBSTITUTE', category: 'text', syntax: 'SUBSTITUTE(text, old_text, new_text, [instance])', apply: a => {
+    const text = str(a, 0)
+    const from = str(a, 1)
+    const to = str(a, 2)
+    if (!from) return text
+    if (a[3] === undefined) return text.split(from).join(to)
+    const n = int(a, 3)
+    let idx = -1
+    for (let i = 0; i < n; i++) {
+      idx = text.indexOf(from, idx + 1)
+      if (idx < 0) return text
+    }
+    return text.slice(0, idx) + to + text.slice(idx + from.length)
+  }},
+  {name: 'REPLACE', category: 'text', syntax: 'REPLACE(old_text, start, num_chars, new_text)', apply: a => {
+    const t = str(a, 0)
+    const s = int(a, 1) - 1
+    return t.slice(0, s) + str(a, 3) + t.slice(s + int(a, 2))
+  }},
+  {name: 'TEXTBEFORE', category: 'text', syntax: 'TEXTBEFORE(text, delimiter)', apply: a => {
+    const t = str(a, 0)
+    const i = t.indexOf(str(a, 1))
+    if (i < 0) throw new FormulaError('NA')
+    return t.slice(0, i)
+  }},
+  {name: 'TEXTAFTER', category: 'text', syntax: 'TEXTAFTER(text, delimiter)', apply: a => {
+    const t = str(a, 0)
+    const d = str(a, 1)
+    const i = t.indexOf(d)
+    if (i < 0) throw new FormulaError('NA')
+    return t.slice(i + d.length)
+  }},
+  {name: 'TEXT', category: 'text', syntax: 'TEXT(value, format_text)', apply: a => {
+    const v = scalar(a[0])
+    const n = typeof v === 'number' ? v : ignoreErr(() => toNumber(v), NaN)
+    if (Number.isNaN(n)) return toText(v)
+    return formatNumber(n, str(a, 1)).text
+  }},
+  {name: 'VALUE', category: 'text', syntax: 'VALUE(text)', apply: a => toNumber(scalar(a[0]))},
+  {name: 'NUMBERVALUE', category: 'text', syntax: 'NUMBERVALUE(text, [decimal_separator], [group_separator])', apply: a => {
+    let t = str(a, 0)
+    const dec = str(a, 1, '.')
+    const grp = str(a, 2, ',')
+    t = t.split(grp).join('').split(dec).join('.').replace(/\s/g, '')
+    return toNumber(t)
+  }},
+  {name: 'FIXED', category: 'text', syntax: 'FIXED(number, [decimals], [no_commas])', apply: a => {
+    const d = int(a, 1, 2)
+    const fmt = (bool(a, 2, false) ? '0' : '#,##0') + (d > 0 ? '.' + '0'.repeat(d) : '')
+    return formatNumber(roundTo(num(a, 0), d), fmt).text
+  }},
+  {name: 'CHAR', category: 'text', syntax: 'CHAR(number)', apply: a => String.fromCharCode(int(a, 0))},
+  {name: 'UNICHAR', category: 'text', syntax: 'UNICHAR(number)', apply: a => String.fromCodePoint(int(a, 0))},
+  {name: 'CODE', category: 'text', syntax: 'CODE(text)', apply: a => {
+    const s = str(a, 0)
+    if (!s) throw new FormulaError('VALUE')
+    return s.charCodeAt(0)
+  }},
+  {name: 'T', category: 'text', syntax: 'T(value)', apply: a => {
+    const v = scalar(a[0])
+    return typeof v === 'string' ? v : ''
   }},
 
   // ===== Дата и время =====
-  {name: 'TODAY', category: 'date', description: 'Текущая дата', syntax: 'TODAY()', apply: () => new Date().toLocaleDateString()},
-  {name: 'NOW', category: 'date', description: 'Текущие дата и время', syntax: 'NOW()', apply: () => new Date().toLocaleString()},
-  {name: 'DATE', category: 'date', description: 'Собрать дату из частей', syntax: 'DATE(год; месяц; день)', apply: a => new Date(num(a, 0), num(a, 1) - 1, num(a, 2)).toLocaleDateString()},
-  {name: 'YEAR', category: 'date', description: 'Год из даты', syntax: 'YEAR(дата)', apply: a => new Date(str(a, 0)).getFullYear()},
-  {name: 'MONTH', category: 'date', description: 'Месяц из даты', syntax: 'MONTH(дата)', apply: a => new Date(str(a, 0)).getMonth() + 1},
-  {name: 'DAY', category: 'date', description: 'День из даты', syntax: 'DAY(дата)', apply: a => new Date(str(a, 0)).getDate()}
+  {name: 'TODAY', category: 'date', syntax: 'TODAY()', returns: 'date', apply: () => todaySerial()},
+  {name: 'NOW', category: 'date', syntax: 'NOW()', returns: 'datetime', apply: () => nowSerial()},
+  {name: 'DATE', category: 'date', syntax: 'DATE(year, month, day)', returns: 'date', apply: a => {
+    let y = int(a, 0)
+    if (y < 1900) y += 1900
+    // переполнение месяцев/дней разрешено, как в Excel: DATE(2024;14;1)
+    const d = new Date(Date.UTC(y, int(a, 1) - 1, int(a, 2)))
+    return dateToSerial(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate())
+  }},
+  {name: 'TIME', category: 'date', syntax: 'TIME(hour, minute, second)', returns: 'time', apply: a => {
+    const t = (int(a, 0) * 3600 + int(a, 1) * 60 + int(a, 2)) / 86400
+    return t - Math.floor(t)
+  }},
+  {name: 'DATEVALUE', category: 'date', syntax: 'DATEVALUE(date_text)', apply: a => {
+    const d = parseDateText(str(a, 0))
+    if (d === null) throw new FormulaError('VALUE')
+    return Math.floor(d)
+  }},
+  {name: 'TIMEVALUE', category: 'date', syntax: 'TIMEVALUE(time_text)', apply: a => {
+    const d = parseDateText(str(a, 0))
+    if (d === null) throw new FormulaError('VALUE')
+    return d - Math.floor(d)
+  }},
+  {name: 'YEAR', category: 'date', syntax: 'YEAR(date)', apply: a => serialToParts(serial(a, 0)).y},
+  {name: 'MONTH', category: 'date', syntax: 'MONTH(date)', apply: a => serialToParts(serial(a, 0)).m},
+  {name: 'DAY', category: 'date', syntax: 'DAY(date)', apply: a => serialToParts(serial(a, 0)).d},
+  {name: 'HOUR', category: 'date', syntax: 'HOUR(time)', apply: a => serialToParts(serial(a, 0)).h},
+  {name: 'MINUTE', category: 'date', syntax: 'MINUTE(time)', apply: a => serialToParts(serial(a, 0)).mi},
+  {name: 'SECOND', category: 'date', syntax: 'SECOND(time)', apply: a => serialToParts(serial(a, 0)).s},
+  {name: 'WEEKDAY', category: 'date', syntax: 'WEEKDAY(date, [return_type])', apply: a => {
+    const dow = serialToParts(serial(a, 0)).dow // 0 = воскресенье
+    const type = int(a, 1, 1)
+    if (type === 2) return dow === 0 ? 7 : dow
+    if (type === 3) return dow === 0 ? 6 : dow - 1
+    return dow + 1
+  }},
+  {name: 'WEEKNUM', category: 'date', syntax: 'WEEKNUM(date, [return_type])', apply: a => {
+    const s = Math.floor(serial(a, 0))
+    const p = serialToParts(s)
+    const jan1 = dateToSerial(p.y, 1, 1)
+    const startDow = int(a, 1, 1) === 2 ? 1 : 0
+    const offset = (serialToParts(jan1).dow - startDow + 7) % 7
+    return Math.floor((s - jan1 + offset) / 7) + 1
+  }},
+  {name: 'ISOWEEKNUM', category: 'date', syntax: 'ISOWEEKNUM(date)', apply: a => {
+    const s = Math.floor(serial(a, 0))
+    const dow = (serialToParts(s).dow + 6) % 7 // пн = 0
+    const thursday = s - dow + 3
+    const y = serialToParts(thursday).y
+    return Math.floor((thursday - dateToSerial(y, 1, 1)) / 7) + 1
+  }},
+  {name: 'EDATE', category: 'date', syntax: 'EDATE(start_date, months)', returns: 'date', apply: a => addMonths(serial(a, 0), int(a, 1), false)},
+  {name: 'EOMONTH', category: 'date', syntax: 'EOMONTH(start_date, months)', returns: 'date', apply: a => addMonths(serial(a, 0), int(a, 1), true)},
+  {name: 'DAYS', category: 'date', syntax: 'DAYS(end_date, start_date)', apply: a => Math.floor(serial(a, 0)) - Math.floor(serial(a, 1))},
+  {name: 'DATEDIF', category: 'date', syntax: 'DATEDIF(start_date, end_date, unit)', apply: a => {
+    const s = serial(a, 0)
+    const e = serial(a, 1)
+    if (e < s) throw new FormulaError('NUM')
+    const ps = serialToParts(s)
+    const pe = serialToParts(e)
+    const unit = str(a, 2).toUpperCase()
+    let months = (pe.y - ps.y) * 12 + (pe.m - ps.m)
+    if (pe.d < ps.d) months--
+    switch (unit) {
+      case 'D': return Math.floor(e) - Math.floor(s)
+      case 'M': return months
+      case 'Y': return Math.floor(months / 12)
+      case 'YM': return months % 12
+      case 'MD': {
+        const ref = pe.d >= ps.d ? 0 : new Date(Date.UTC(pe.y, pe.m - 1, 0)).getUTCDate()
+        return pe.d - ps.d + ref
+      }
+      case 'YD': {
+        let start = dateToSerial(pe.y, ps.m, ps.d)
+        if (start > e) start = dateToSerial(pe.y - 1, ps.m, ps.d)
+        return Math.floor(e) - Math.floor(start)
+      }
+      default: throw new FormulaError('NUM')
+    }
+  }},
+  {name: 'YEARFRAC', category: 'date', syntax: 'YEARFRAC(start_date, end_date)', apply: a => {
+    const s = serialToParts(serial(a, 0))
+    const e = serialToParts(serial(a, 1))
+    // базис 0 (US 30/360)
+    let d1 = s.d
+    let d2 = e.d
+    if (d1 === 31) d1 = 30
+    if (d2 === 31 && d1 >= 30) d2 = 30
+    return Math.abs(((e.y - s.y) * 360 + (e.m - s.m) * 30 + (d2 - d1)) / 360)
+  }},
+  {name: 'NETWORKDAYS', category: 'date', syntax: 'NETWORKDAYS(start_date, end_date, [holidays])', apply: a => {
+    let s = Math.floor(serial(a, 0))
+    let e = Math.floor(serial(a, 1))
+    const sign = e < s ? -1 : 1
+    if (e < s) [s, e] = [e, s]
+    const hol = holidaySet(a[2])
+    let n = 0
+    for (let d = s; d <= e; d++) {
+      if (!isWeekend(d) && !hol.has(d)) n++
+    }
+    return n * sign
+  }},
+  {name: 'WORKDAY', category: 'date', syntax: 'WORKDAY(start_date, days, [holidays])', returns: 'date', apply: a => {
+    let d = Math.floor(serial(a, 0))
+    let left = int(a, 1)
+    const step = left < 0 ? -1 : 1
+    const hol = holidaySet(a[2])
+    while (left !== 0) {
+      d += step
+      if (!isWeekend(d) && !hol.has(d)) left -= step
+    }
+    return d
+  }},
+
+  // ===== Ссылки и поиск =====
+  {name: 'VLOOKUP', category: 'lookup', syntax: 'VLOOKUP(lookup_value, table_array, col_index, [range_lookup])', lazy: (n, ctx) => {
+    const value = scalar(ctx.arg(n[0]))
+    const table = matrix(ctx.arg(n[1]))
+    const col = Math.trunc(toNumber(scalar(ctx.arg(n[2]))))
+    const approx = n[3] ? toBoolean(scalar(ctx.arg(n[3]))) : true
+    if (col < 1 || col > table.cols) throw new FormulaError('REF')
+    const idx = lookupIndex(table.col(0).values(), value, approx ? 1 : 0)
+    if (idx < 0) throw new FormulaError('NA')
+    return table.get(idx, col - 1)
+  }},
+  {name: 'HLOOKUP', category: 'lookup', syntax: 'HLOOKUP(lookup_value, table_array, row_index, [range_lookup])', lazy: (n, ctx) => {
+    const value = scalar(ctx.arg(n[0]))
+    const table = matrix(ctx.arg(n[1]))
+    const row = Math.trunc(toNumber(scalar(ctx.arg(n[2]))))
+    const approx = n[3] ? toBoolean(scalar(ctx.arg(n[3]))) : true
+    if (row < 1 || row > table.rows) throw new FormulaError('REF')
+    const idx = lookupIndex(table.row(0).values(), value, approx ? 1 : 0)
+    if (idx < 0) throw new FormulaError('NA')
+    return table.get(row - 1, idx)
+  }},
+  {name: 'XLOOKUP', category: 'lookup', syntax: 'XLOOKUP(lookup_value, lookup_array, return_array, [if_not_found], [match_mode], [search_mode])', lazy: (n, ctx) => {
+    const value = scalar(ctx.arg(n[0]))
+    const look = matrix(ctx.arg(n[1]))
+    const ret = matrix(ctx.arg(n[2]))
+    const mode = n[4] ? Math.trunc(toNumber(scalar(ctx.arg(n[4])))) : 0
+    const reverse = n[5] ? toNumber(scalar(ctx.arg(n[5]))) < 0 : false
+    const vertical = look.cols === 1
+    const idx = xlookupIndex(look.values(), value, mode, reverse)
+    if (idx < 0) {
+      if (n[3]) return ctx.arg(n[3])
+      throw new FormulaError('NA')
+    }
+    return vertical ? ret.row(idx) : ret.col(idx)
+  }},
+  {name: 'MATCH', category: 'lookup', syntax: 'MATCH(lookup_value, lookup_array, [match_type])', apply: a => {
+    const value = scalar(a[0])
+    const vec = matrix(a[1]).values()
+    const type = int(a, 2, 1)
+    const idx = lookupIndex(vec, value, type)
+    if (idx < 0) throw new FormulaError('NA')
+    return idx + 1
+  }},
+  {name: 'XMATCH', category: 'lookup', syntax: 'XMATCH(lookup_value, lookup_array, [match_mode], [search_mode])', apply: a => {
+    const idx = xlookupIndex(matrix(a[1]).values(), scalar(a[0]), int(a, 2, 0), num(a, 3, 1) < 0)
+    if (idx < 0) throw new FormulaError('NA')
+    return idx + 1
+  }},
+  {name: 'INDEX', category: 'lookup', syntax: 'INDEX(array, row_num, [column_num])', apply: a => {
+    const m = matrix(a[0])
+    let r = int(a, 1, 0)
+    let c = int(a, 2, 0)
+    // одномерный диапазон: INDEX(A1:A10; 3) или INDEX(A1:E1; 3)
+    if (m.rows === 1 && a[2] === undefined) {
+      c = r
+      r = 1
+    }
+    if (r < 0 || c < 0 || r > m.rows || c > m.cols) throw new FormulaError('REF')
+    if (r === 0 && c === 0) return m
+    if (r === 0) return m.col(c - 1)
+    if (c === 0) return m.cols === 1 ? m.get(r - 1, 0) : m.row(r - 1)
+    return m.get(r - 1, c - 1)
+  }},
+  {name: 'LOOKUP', category: 'lookup', syntax: 'LOOKUP(lookup_value, lookup_vector, [result_vector])', apply: a => {
+    const vec = matrix(a[1])
+    const look = vec.cols === 1 || vec.rows >= vec.cols ? vec.col(0) : vec.row(0)
+    const idx = lookupIndex(look.values(), scalar(a[0]), 1)
+    if (idx < 0) throw new FormulaError('NA')
+    if (a[2] !== undefined) return matrix(a[2]).values()[idx] ?? new FormulaError('NA')
+    return vec.cols === 1 || vec.rows >= vec.cols
+      ? vec.get(idx, vec.cols - 1)
+      : vec.get(vec.rows - 1, idx)
+  }},
+  {name: 'ROW', category: 'lookup', syntax: 'ROW([reference])', lazy: (n, ctx) => {
+    if (!n[0]) return ctx.row + 1
+    const v = ctx.arg(n[0])
+    if (!(v instanceof Matrix) || !v.ref) throw new FormulaError('VALUE')
+    return v.ref.r1 + 1
+  }},
+  {name: 'COLUMN', category: 'lookup', syntax: 'COLUMN([reference])', lazy: (n, ctx) => {
+    if (!n[0]) return ctx.col + 1
+    const v = ctx.arg(n[0])
+    if (!(v instanceof Matrix) || !v.ref) throw new FormulaError('VALUE')
+    return v.ref.c1 + 1
+  }},
+  {name: 'ROWS', category: 'lookup', syntax: 'ROWS(array)', apply: a => matrix(a[0]).rows},
+  {name: 'COLUMNS', category: 'lookup', syntax: 'COLUMNS(array)', apply: a => matrix(a[0]).cols},
+  {name: 'OFFSET', category: 'lookup', syntax: 'OFFSET(reference, rows, cols, [height], [width])', apply: (a, ctx) => {
+    const m = a[0]
+    if (!(m instanceof Matrix) || !m.ref) throw new FormulaError('VALUE')
+    const r1 = m.ref.r1 + int(a, 1)
+    const c1 = m.ref.c1 + int(a, 2)
+    const h = int(a, 3, m.rows)
+    const w = int(a, 4, m.cols)
+    if (r1 < 0 || c1 < 0 || h < 1 || w < 1) throw new FormulaError('REF')
+    return ctx.ev.rangeMatrix(m.ref.sheet, r1, c1, r1 + h - 1, c1 + w - 1)
+  }},
+  {name: 'INDIRECT', category: 'lookup', syntax: 'INDIRECT(ref_text)', apply: (a, ctx) => {
+    const text = str(a, 0)
+    if (!/^('?[^']*'?!)?\$?[A-Za-z]{1,3}\$?\d+(:\$?[A-Za-z]{1,3}\$?\d+)?$/.test(text.trim())) {
+      throw new FormulaError('REF')
+    }
+    return ctx.ev.expression(text, ctx.sheet, ctx.row, ctx.col)
+  }},
+  {name: 'TRANSPOSE', category: 'lookup', syntax: 'TRANSPOSE(array)', apply: a => {
+    const m = matrix(a[0]).toArray()
+    return Matrix.of(m[0] ? m[0].map((_, c) => m.map(r => r[c])) : [])
+  }},
+  {name: 'UNIQUE', category: 'lookup', syntax: 'UNIQUE(array)', apply: a => {
+    const seen = new Set<string>()
+    const out: CellValue[][] = []
+    for (const v of matrix(a[0]).values()) {
+      const key = v instanceof FormulaError ? v.text : `${typeof v}:${String(v).toLowerCase()}`
+      if (!seen.has(key)) {
+        seen.add(key)
+        out.push([v])
+      }
+    }
+    return Matrix.of(out)
+  }},
+  {name: 'SORT', category: 'lookup', syntax: 'SORT(array, [sort_index], [sort_order])', apply: a => {
+    const rows = matrix(a[0]).toArray()
+    const idx = int(a, 1, 1) - 1
+    const ord = int(a, 2, 1) < 0 ? -1 : 1
+    rows.sort((x, y) => ignoreErr(() => compareValues(x[idx], y[idx]), 0) * ord)
+    return Matrix.of(rows)
+  }},
+  {name: 'FILTER', category: 'lookup', syntax: 'FILTER(array, include, [if_empty])', apply: a => {
+    const rows = matrix(a[0]).toArray()
+    const inc = matrix(a[1]).values()
+    const out = rows.filter((_, i) => ignoreErr(() => toBoolean(inc[i] ?? false), false))
+    if (!out.length) {
+      if (a[2] !== undefined) return a[2]
+      throw new FormulaError('NA', 'Empty filter')
+    }
+    return Matrix.of(out)
+  }},
+  {name: 'SEQUENCE', category: 'lookup', syntax: 'SEQUENCE(rows, [columns], [start], [step])', apply: a => {
+    const rows = int(a, 0)
+    const cols = int(a, 1, 1)
+    const start = num(a, 2, 1)
+    const step = num(a, 3, 1)
+    const out: CellValue[][] = []
+    for (let r = 0; r < rows; r++) {
+      out.push(Array.from({length: cols}, (_, c) => start + (r * cols + c) * step))
+    }
+    return Matrix.of(out)
+  }},
+
+  // ===== Информационные =====
+  {name: 'ISBLANK', category: 'info', syntax: 'ISBLANK(value)', lazy: (n, ctx) => tryArg(ctx, n[0]) === null},
+  {name: 'ISNUMBER', category: 'info', syntax: 'ISNUMBER(value)', lazy: (n, ctx) => typeof tryArg(ctx, n[0]) === 'number'},
+  {name: 'ISTEXT', category: 'info', syntax: 'ISTEXT(value)', lazy: (n, ctx) => typeof tryArg(ctx, n[0]) === 'string'},
+  {name: 'ISNONTEXT', category: 'info', syntax: 'ISNONTEXT(value)', lazy: (n, ctx) => typeof tryArg(ctx, n[0]) !== 'string'},
+  {name: 'ISLOGICAL', category: 'info', syntax: 'ISLOGICAL(value)', lazy: (n, ctx) => typeof tryArg(ctx, n[0]) === 'boolean'},
+  {name: 'ISERROR', category: 'info', syntax: 'ISERROR(value)', lazy: (n, ctx) => isErr(tryArg(ctx, n[0]))},
+  {name: 'ISERR', category: 'info', syntax: 'ISERR(value)', lazy: (n, ctx) => {
+    const v = tryArg(ctx, n[0])
+    return v instanceof FormulaError && v.code !== 'NA'
+  }},
+  {name: 'ISNA', category: 'info', syntax: 'ISNA(value)', lazy: (n, ctx) => {
+    const v = tryArg(ctx, n[0])
+    return v instanceof FormulaError && v.code === 'NA'
+  }},
+  {name: 'ISEVEN', category: 'info', syntax: 'ISEVEN(number)', apply: a => Math.trunc(num(a, 0)) % 2 === 0},
+  {name: 'ISODD', category: 'info', syntax: 'ISODD(number)', apply: a => Math.abs(Math.trunc(num(a, 0)) % 2) === 1},
+  {name: 'NA', category: 'info', syntax: 'NA()', apply: () => {
+    throw new FormulaError('NA')
+  }},
+  {name: 'N', category: 'info', syntax: 'N(value)', apply: a => {
+    const v = scalar(a[0])
+    return typeof v === 'number' ? v : v === true ? 1 : 0
+  }},
+  {name: 'TYPE', category: 'info', syntax: 'TYPE(value)', lazy: (n, ctx) => {
+    const v = tryArg(ctx, n[0])
+    if (v instanceof Matrix) return 64
+    if (v instanceof FormulaError) return 16
+    if (typeof v === 'number' || v === null) return 1
+    if (typeof v === 'string') return 2
+    return 4
+  }},
+
+  // ===== Финансовые =====
+  {name: 'PMT', category: 'finance', syntax: 'PMT(rate, nper, pv, [fv], [type])', apply: a => pmt(num(a, 0), num(a, 1), num(a, 2), num(a, 3, 0), num(a, 4, 0))},
+  {name: 'FV', category: 'finance', syntax: 'FV(rate, nper, pmt, [pv], [type])', apply: a => {
+    const rate = num(a, 0)
+    const n = num(a, 1)
+    const p = num(a, 2)
+    const pv = num(a, 3, 0)
+    const type = num(a, 4, 0)
+    if (rate === 0) return -(pv + p * n)
+    const f = Math.pow(1 + rate, n)
+    return -(pv * f + p * (1 + rate * type) * (f - 1) / rate)
+  }},
+  {name: 'PV', category: 'finance', syntax: 'PV(rate, nper, pmt, [fv], [type])', apply: a => {
+    const rate = num(a, 0)
+    const n = num(a, 1)
+    const p = num(a, 2)
+    const fv = num(a, 3, 0)
+    const type = num(a, 4, 0)
+    if (rate === 0) return -(fv + p * n)
+    const f = Math.pow(1 + rate, n)
+    return -(fv + p * (1 + rate * type) * (f - 1) / rate) / f
+  }},
+  {name: 'NPER', category: 'finance', syntax: 'NPER(rate, pmt, pv, [fv], [type])', apply: a => {
+    const rate = num(a, 0)
+    const p = num(a, 1)
+    const pv = num(a, 2)
+    const fv = num(a, 3, 0)
+    const type = num(a, 4, 0)
+    if (rate === 0) return -(pv + fv) / p
+    const z = p * (1 + rate * type) / rate
+    return Math.log((z - fv) / (z + pv)) / Math.log(1 + rate)
+  }},
+  {name: 'NPV', category: 'finance', syntax: 'NPV(rate, value1, …)', apply: a => {
+    const rate = num(a, 0)
+    return nums(a.slice(1)).reduce((s, v, i) => s + v / Math.pow(1 + rate, i + 1), 0)
+  }},
+  {name: 'IRR', category: 'finance', syntax: 'IRR(values, [guess])', apply: a => {
+    const cf = nums([a[0]])
+    let r = num(a, 1, 0.1)
+    for (let it = 0; it < 100; it++) {
+      let f = 0
+      let df = 0
+      cf.forEach((c, i) => {
+        f += c / Math.pow(1 + r, i)
+        df -= i * c / Math.pow(1 + r, i + 1)
+      })
+      if (df === 0) break
+      const next = r - f / df
+      if (Math.abs(next - r) < 1e-10) return next
+      r = next
+    }
+    throw new FormulaError('NUM')
+  }}
 ])
 
+// синонимы современных имён Excel
+const ALIASES: Record<string, string> = {
+  'STDEV.S': 'STDEV', 'STDEV.P': 'STDEVP', 'VAR.S': 'VAR', 'VAR.P': 'VARP',
+  'MODE.SNGL': 'MODE', 'RANK.EQ': 'RANK', 'PERCENTILE.INC': 'PERCENTILE',
+  'QUARTILE.INC': 'QUARTILE', 'CEILING.PRECISE': 'CEILING.MATH', 'FLOOR.PRECISE': 'FLOOR.MATH'
+}
+for (const [alias, target] of Object.entries(ALIASES)) {
+  FUNCTIONS[alias] = {...FUNCTIONS[target], name: alias}
+}
+
+/** Список для панели функций (без синонимов-алиасов). */
 export const FUNCTION_LIST: FormulaFunction[] = Object.values(FUNCTIONS)
+    .filter(f => !(f.name in ALIASES) && f.name !== 'AVG')
+    .sort((a, b) => a.name.localeCompare(b.name))

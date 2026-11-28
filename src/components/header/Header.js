@@ -1,25 +1,18 @@
 import {ExcelComponent} from '@core/ExcelComponent'
-import {$} from '@core/dom'
 import {changeTitle, importSheets} from '@/redux/actions'
-import {defaultTitle} from '@/constants'
-import {debounce, storage, escapeHtml} from '@core/utils'
+import {debounce, escapeHtml} from '@core/utils'
 import {ActiveRoute} from '@core/routes/ActiveRoute'
-import {parseXlsxFile} from '@core/xlsx/import'
-import {exportXlsx} from '@core/xlsx/export'
-
-function storageName(param) {
-  return 'excel' + param
-}
+import {deleteDoc} from '@core/docStore'
+import {showContextMenu} from '@/components/context-menu/contextMenu'
+import {confirmDialog} from '@/components/dialog/promptDialog'
+import {pickFile, readSpreadsheet, saveAs} from '@/components/header/fileActions'
+import {LANGS, getLang, setLang, t} from '@/i18n'
 
 export class Header extends ExcelComponent {
   static className = 'excel__header'
 
   constructor($root, options) {
-    super($root, {
-      name: 'Header',
-      listeners: ['input', 'click'],
-      ...options
-    })
+    super($root, {name: 'Header', listeners: ['input', 'click', 'change', 'keydown'], ...options})
   }
 
   prepare() {
@@ -27,88 +20,86 @@ export class Header extends ExcelComponent {
   }
 
   toHTML() {
-    const title = this.store.getState().title || defaultTitle
+    const title = this.store.getState().title || t('doc.defaultTitle')
+    const b = (action, icon, title) =>
+      `<button class="hd-btn" data-button="${action}" title="${escapeHtml(title)}"><i class="material-icons">${icon}</i></button>`
     return `
-      <input type="text" class="input" value="${escapeHtml(title)}" />
-      <div>
-        <div class="button" data-button="undo" title="Отменить (Ctrl+Z)">
-          <i data-button="undo" class="material-icons">undo</i>
+      <div class="hd-left">
+        <a class="hd-logo" href="#" title="${escapeHtml(t('header.home'))}"><i class="material-icons">grid_on</i></a>
+        <div class="hd-quick">
+          ${b('undo', 'undo', t('header.undo') + ' (Ctrl+Z)')}
+          ${b('redo', 'redo', t('header.redo') + ' (Ctrl+Y)')}
         </div>
-        <div class="button" data-button="redo" title="Вернуть (Ctrl+Y)">
-          <i data-button="redo" class="material-icons">redo</i>
-        </div>
-        <div class="button" data-button="import" title="Открыть .xlsx">
-          <i data-button="import" class="material-icons">upload_file</i>
-        </div>
-        <div class="button" data-button="export" title="Скачать .xlsx">
-          <i data-button="export" class="material-icons">download</i>
-        </div>
-        <div class="button" data-button="remove" title="Удалить таблицу">
-          <i data-button="remove" class="material-icons">delete</i>
-        </div>
-        <div class="button" data-button="exit" title="На дашборд">
-          <i data-button="exit" class="material-icons">exit_to_app</i>
-        </div>
+        <input type="text" class="input hd-title" value="${escapeHtml(title)}" spellcheck="false"
+               aria-label="${escapeHtml(t('header.titleLabel'))}" />
       </div>
-      <input type="file" id="excel-import"
-             accept=".xlsx,.xls,.csv" style="display: none" />
+      <div class="hd-right">
+        ${b('import', 'folder_open', t('header.open'))}
+        ${b('export', 'save_alt', t('header.save'))}
+        <select class="hd-lang" data-lang title="${escapeHtml(t('header.language'))}">
+          ${LANGS.map(l => `<option value="${l.code}"${l.code === getLang() ? ' selected' : ''}>${l.short} · ${l.label}</option>`).join('')}
+        </select>
+        ${b('remove', 'delete_outline', t('header.delete'))}
+        ${b('exit', 'home', t('header.home'))}
+      </div>
     `
   }
 
   init() {
     super.init()
-    // change у file input навешиваем напрямую — это не bubbling-friendly событие
-    this.$root.find('#excel-import').on('change', this.onImportFile.bind(this))
+    this.$on('header:import', () => this.importFile())
+    this.$on('header:export', kind => saveAs(this.store.getState(), kind))
   }
 
-  async onImportFile(event) {
-    const input = event.target
-    const file = input.files && input.files[0]
-    // сбрасываем value, иначе повторный выбор того же файла не вызовет change
-    input.value = ''
-    if (!file) {
-      return
-    }
-    try {
-      const {title, sheets, warnings} = await parseXlsxFile(file)
-      if (warnings.length) {
-        alert(warnings.join('\n'))
-      }
-      // через стор, чтобы отложенное (debounce) сохранение не затёрло импорт старым состоянием
-      this.store.dispatch(importSheets({title, sheets}))
-      storage(storageName(ActiveRoute.param), this.store.getState())
-      window.location.reload()
-    } catch (e) {
-      alert('Не удалось открыть файл: ' + (e && e.message ? e.message : e))
-    }
+  async importFile() {
+    const file = await pickFile()
+    if (!file) return
+    const res = await readSpreadsheet(file)
+    if (!res) return
+    this.$dispatch(importSheets({title: res.title, sheets: res.sheets}))
+    this.$root.$el.querySelector('.hd-title').value = res.title
   }
 
-  onClick(event) {
-    const $target = $(event.target)
-    const button = $target.data.button
+  async onClick(event) {
+    const button = event.target.closest('[data-button]')?.dataset.button
     if (button === 'undo') {
       this.store.undo()
     } else if (button === 'redo') {
       this.store.redo()
     } else if (button === 'remove') {
-      const decision = confirm('Точно удалить эту таблицу?')
-      if (decision) {
-        localStorage.removeItem(storageName(ActiveRoute.param))
+      if (await confirmDialog(t('header.confirmDelete'), {okLabel: t('header.delete'), danger: true})) {
+        this.$emit('doc:deleted')
+        await deleteDoc(ActiveRoute.param)
         ActiveRoute.navigate('')
       }
     } else if (button === 'exit') {
       ActiveRoute.navigate('')
     } else if (button === 'import') {
-      this.$root.find('#excel-import').$el.click()
+      this.importFile()
     } else if (button === 'export') {
-      exportXlsx(this.store.getState()).catch(e => {
-        alert('Не удалось сохранить файл: ' + (e && e.message ? e.message : e))
-      })
+      const r = event.target.closest('[data-button]').getBoundingClientRect()
+      showContextMenu(r.left - 120, r.bottom + 2, [
+        {label: t('header.saveXlsx'), icon: 'table_view', onClick: () => saveAs(this.store.getState(), 'xlsx')},
+        {label: t('header.saveCsv'), icon: 'description', onClick: () => saveAs(this.store.getState(), 'csv')}
+      ])
+    }
+  }
+
+  onChange(event) {
+    if (event.target.matches('[data-lang]')) setLang(event.target.value)
+  }
+
+  onKeydown(event) {
+    if (event.target.matches('.hd-title') && (event.key === 'Enter' || event.key === 'Escape')) {
+      event.preventDefault()
+      event.target.blur()
+      this.$emit('cmd', 'focus')
     }
   }
 
   onInput(event) {
-    const $target = $(event.target)
-    this.$dispatch(changeTitle($target.text()))
+    if (event.target.matches('.hd-title')) {
+      this.$dispatch(changeTitle(event.target.value.trim() || t('doc.defaultTitle')))
+    }
   }
 }

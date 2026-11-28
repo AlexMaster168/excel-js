@@ -25,7 +25,16 @@ import {
   REMOVE_CHART,
   MOVE_CHART,
   PASTE_RANGE,
-  SET_STATE
+  SET_STATE,
+  SET_CELLS,
+  PATCH_STYLES,
+  SET_BORDERS,
+  CLEAR_RANGE,
+  AUTOFILL,
+  SORT_RANGE,
+  SET_FREEZE,
+  TOGGLE_GRID,
+  MOVE_RANGE
 } from '@/redux/types'
 import type {
   Action,
@@ -44,7 +53,14 @@ import type {
   RenameSheetData,
   ResizeData,
   SetTitleData,
-  SheetState
+  SheetState,
+  SetCellsData,
+  PatchStylesData,
+  SetBordersData,
+  ClearRangeData,
+  AutofillData,
+  SortRangeData,
+  MoveRangeData
 } from '@/redux/types'
 
 export function tableResize(data: ResizeData): Action {
@@ -87,8 +103,8 @@ export function setActiveSheet(index: number): Action {
   return {type: SET_ACTIVE_SHEET, data: index}
 }
 
-export function addSheet(): Action {
-  return {type: ADD_SHEET}
+export function addSheet(name?: string): Action {
+  return {type: ADD_SHEET, data: name}
 }
 
 export function renameSheet(data: RenameSheetData): Action {
@@ -161,4 +177,40 @@ export function mergeCells(range: CellRange): Action {
 
 export function unmergeCells(range: CellRange): Action {
   return {type: UNMERGE_CELLS, data: range}
+}
+
+export function setCells(data: SetCellsData): Action {
+  return {type: SET_CELLS, data}
+}
+
+export function patchStyles(data: PatchStylesData): Action {
+  return {type: PATCH_STYLES, data}
+}
+
+export function setBorders(data: SetBordersData): Action {
+  return {type: SET_BORDERS, data}
+}
+
+export function clearRange(data: ClearRangeData): Action {
+  return {type: CLEAR_RANGE, data}
+}
+
+export function autofill(data: AutofillData): Action {
+  return {type: AUTOFILL, data}
+}
+
+export function sortRange(data: SortRangeData): Action {
+  return {type: SORT_RANGE, data}
+}
+
+export function setFreeze(rows: number, cols: number): Action {
+  return {type: SET_FREEZE, data: {rows, cols}}
+}
+
+export function toggleGrid(): Action {
+  return {type: TOGGLE_GRID}
+}
+
+export function moveRange(data: MoveRangeData): Action {
+  return {type: MOVE_RANGE, data}
 }

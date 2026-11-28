@@ -1,57 +1,110 @@
-@import "variables";
-@import "mixins";
-
+@use "variables" as *;
 
 .excel__formula {
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: $header-height + $toolbar-height;
-  height: $formula-height;
+  position: relative;
+  flex: none;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
+  min-height: $formula-height;
+  padding: 3px 6px;
+  gap: 6px;
   border-bottom: 1px solid $border-color;
+  background: #fff;
+  z-index: 20;
 
-  .info {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    height: 100%;
-    min-width: $info-cell-width;
-    font-size: 15px;
-    font-weight: bold;
-    font-style: italic;
-    color: #fff;
-    background: $primary-color;
-    border-right: 1px solid $border-color;
-    cursor: pointer;
-    user-select: none;
+  .namebox {
+    flex: none;
+    width: 110px;
+    height: 24px;
+    padding: 0 6px;
+    border: 1px solid #c8c8c8;
+    border-radius: 3px;
+    font: inherit;
+    outline: none;
 
-    &:hover {
-      filter: brightness(1.1);
+    &:focus {
+      border-color: $accent;
     }
   }
 
-  .input {
-    padding: 4px;
-    font-size: 12px;
+  .formula__buttons {
+    display: flex;
+    align-items: center;
+    height: 24px;
+    padding-right: 6px;
+    border-right: 1px solid #e0e0e0;
+  }
+
+  .fx-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    border: none;
+    border-radius: 3px;
+    background: transparent;
+    color: #aaa;
+    cursor: pointer;
+
+    i {
+      font-size: 17px;
+    }
+
+    &:hover {
+      background: #eee;
+    }
+
+    &--fx {
+      color: $text;
+
+      i {
+        font-family: Georgia, serif;
+        font-style: italic;
+        font-weight: bold;
+        font-size: 14px;
+      }
+    }
+  }
+
+  &.editing .fx-btn[data-fx="cancel"] {
+    color: $danger;
+  }
+
+  &.editing .fx-btn[data-fx="enter"] {
+    color: $accent;
+  }
+
+  .formula-input {
+    flex: 1;
+    height: 24px;
+    min-height: 24px;
+    padding: 3px 6px;
+    border: 1px solid transparent;
+    resize: none;
+    font: 13px Consolas, 'Cascadia Mono', Menlo, monospace;
+    line-height: 18px;
     outline: none;
-    width: 100%;
-    height: 100%;
-    color: #000;
+    overflow: hidden;
+
+    &:focus {
+      border-color: #c8c8c8;
+    }
   }
 
   .formula__dialog {
     position: absolute;
     top: 100%;
-    left: 0;
+    left: 120px;
     z-index: 2000;
     display: none;
-    width: 520px;
-    max-width: 96vw;
+    width: 600px;
+    max-width: calc(100vw - 140px);
     background: #fff;
     border: 1px solid $border-color;
-    box-shadow: 0 6px 18px rgba(0, 0, 0, .18);
+    border-radius: 8px;
+    box-shadow: 0 12px 36px rgba(0, 0, 0, .22);
+    overflow: hidden;
 
     &.open {
       display: block;
@@ -59,146 +112,185 @@
   }
 
   .formula__dialog-head {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding: 8px;
-    border-bottom: 1px solid $border-color;
+    padding: 10px 12px 0;
+    border-bottom: 1px solid #eee;
+  }
+
+  .formula__dialog-title {
+    display: block;
+    margin-bottom: 8px;
+    font-size: 14px;
+    font-weight: 600;
   }
 
   .formula__search {
-    height: 26px;
-    padding: 2px 8px;
-    font-size: 13px;
-    border: 1px solid $border-color;
-    border-radius: 3px;
+    width: 100%;
+    height: 30px;
+    padding: 0 10px;
+    border: 1px solid #c8c8c8;
+    border-radius: 4px;
     outline: none;
 
     &:focus {
-      border-color: $primary-color;
+      border-color: $accent;
     }
   }
 
   .formula__tabs {
     display: flex;
     flex-wrap: wrap;
-    gap: 4px;
+    gap: 2px;
+    padding: 8px 0;
   }
 
   .formula__tab {
     padding: 3px 8px;
-    font-size: 11px;
-    color: #444;
-    background: #f1f3f4;
     border: 1px solid transparent;
     border-radius: 12px;
+    background: transparent;
+    color: $muted;
     cursor: pointer;
 
     &:hover {
-      background: #e3e6e8;
+      background: #f2f2f2;
     }
 
     &.active {
-      color: #fff;
-      background: $primary-color;
+      background: $accent-light;
+      border-color: #9ccdb0;
+      color: $accent-dark;
     }
   }
 
   .formula__dialog-body {
     display: flex;
-    height: 260px;
+    height: 280px;
   }
 
   .formula__fnlist {
-    width: 55%;
+    width: 46%;
     overflow-y: auto;
-    border-right: 1px solid $border-color;
+    border-right: 1px solid #eee;
   }
 
   .formula__fn {
     display: flex;
     justify-content: space-between;
-    align-items: center;
     gap: 8px;
-    padding: 5px 10px;
+    padding: 5px 12px;
     cursor: pointer;
 
-    .formula__fn-name {
-      font-weight: bold;
-      color: #000;
-    }
-
-    .formula__fn-cat {
-      font-size: 10px;
-      color: #999;
-    }
-
     &:hover {
-      background: #f1f3f4;
+      background: #f5f5f5;
     }
 
     &.active {
-      background: $primary-color;
-
-      .formula__fn-name,
-      .formula__fn-cat {
-        color: #fff;
-      }
+      background: $accent-light;
     }
   }
 
-  .formula__empty {
-    padding: 16px 10px;
+  .formula__fn-name {
+    font-family: Consolas, monospace;
+    font-weight: 600;
+  }
+
+  .formula__fn-cat {
     color: #999;
-    font-size: 12px;
+    font-size: 11px;
+    white-space: nowrap;
   }
 
   .formula__fninfo {
-    width: 45%;
-    padding: 12px;
-    overflow-y: auto;
-  }
-
-  .formula__hint {
-    color: #999;
-    font-size: 12px;
+    flex: 1;
+    padding: 14px;
   }
 
   .formula__info-name {
     font-size: 16px;
-    font-weight: bold;
-    color: #000;
+    font-weight: 700;
+    font-family: Consolas, monospace;
   }
 
   .formula__info-syntax {
-    margin: 6px 0;
+    margin: 8px 0;
     padding: 6px 8px;
-    font-family: monospace;
-    font-size: 12px;
-    color: #1a3c8a;
-    background: #f1f3f4;
-    border-radius: 3px;
+    background: #f6f6f6;
+    border-radius: 4px;
+    font-family: Consolas, monospace;
     word-break: break-word;
   }
 
   .formula__info-desc {
-    font-size: 12px;
-    color: #555;
-    line-height: 1.4;
+    color: #444;
+    line-height: 1.5;
   }
 
   .formula__insert {
-    margin-top: 12px;
-    padding: 6px 12px;
-    color: #fff;
-    background: $primary-color;
+    margin-top: 14px;
+    padding: 6px 14px;
     border: none;
-    border-radius: 3px;
+    border-radius: 4px;
+    background: $accent;
+    color: #fff;
     cursor: pointer;
-    font-size: 12px;
 
     &:hover {
-      opacity: .9;
+      background: $accent-dark;
     }
   }
+
+  .formula__hint,
+  .formula__empty {
+    padding: 14px;
+    color: #999;
+  }
+}
+
+.fn-assist {
+  position: fixed;
+  z-index: 3000;
+  display: none;
+  min-width: 260px;
+  max-width: 420px;
+  padding: 3px 0;
+  background: #fff;
+  border: 1px solid $border-color;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, .16);
+
+  &__item {
+    display: flex;
+    gap: 10px;
+    padding: 3px 10px;
+    cursor: pointer;
+
+    &.active,
+    &:hover {
+      background: $accent-light;
+    }
+  }
+
+  &__name {
+    flex: none;
+    font-family: Consolas, monospace;
+    font-weight: 600;
+  }
+
+  &__desc {
+    color: $muted;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+.fn-tip {
+  position: fixed;
+  z-index: 2999;
+  display: none;
+  padding: 3px 8px;
+  background: #fffbe6;
+  border: 1px solid #d9c36a;
+  font-family: Consolas, monospace;
+  font-size: 12px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, .12);
 }

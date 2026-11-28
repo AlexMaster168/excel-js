@@ -1,26 +1,11 @@
+// Строка формул: поле имени (A1 / переход по ссылке), кнопки ✕ ✓ fx, поле ввода
+// и диалог «Вставить функцию» с поиском, категориями и описаниями на трёх языках.
+
 import {ExcelComponent} from '@core/ExcelComponent'
-import {$} from '@core/dom'
-import {FUNCTION_LIST, CATEGORY_LABELS} from '@core/formula'
-
-const CATEGORIES = [
-  {key: 'all', label: 'Все'},
-  {key: 'math', label: 'Математ.'},
-  {key: 'stat', label: 'Статист.'},
-  {key: 'logic', label: 'Логич.'},
-  {key: 'text', label: 'Текст'},
-  {key: 'date', label: 'Дата'}
-]
-
-function placeCaretAt(el, offset) {
-  const node = el.firstChild || el
-  const max = (node.textContent || '').length
-  const range = document.createRange()
-  range.setStart(node, Math.min(offset, max))
-  range.collapse(true)
-  const sel = window.getSelection()
-  sel.removeAllRanges()
-  sel.addRange(range)
-}
+import {FUNCTION_LIST, CATEGORIES} from '@core/formula'
+import {escapeHtml} from '@core/utils'
+import {fnDescription, t} from '@/i18n'
+import {assistKeydown, hideAssist, updateAssist} from '@/components/formula/assist'
 
 export class Formula extends ExcelComponent {
   static className = 'excel__formula'
@@ -28,24 +13,33 @@ export class Formula extends ExcelComponent {
   constructor($root, options) {
     super($root, {
       name: 'Formula',
-      listeners: ['input', 'keydown', 'click'],
-      subscribe: ['currentText'],
+      listeners: ['input', 'keydown', 'click', 'focusin', 'focusout'],
       ...options
     })
     this.panelOpen = false
     this.search = ''
     this.category = 'all'
     this.selectedFn = null
+    this.editing = false
   }
 
   toHTML() {
     return `
-      <div class="info" data-fx="toggle" title="Вставить функцию">fx</div>
-      <div id="formula" class="input" contenteditable spellcheck="false"></div>
+      <input class="namebox" data-namebox spellcheck="false" title="${escapeHtml(t('formula.nameBox'))}" />
+      <div class="formula__buttons">
+        <button class="fx-btn" data-fx="cancel" title="${escapeHtml(t('formula.cancel'))}">
+          <i class="material-icons" data-fx="cancel">close</i></button>
+        <button class="fx-btn" data-fx="enter" title="${escapeHtml(t('formula.enter'))}">
+          <i class="material-icons" data-fx="enter">check</i></button>
+        <button class="fx-btn fx-btn--fx" data-fx="toggle" title="${escapeHtml(t('formula.insertFunction'))}">
+          <i data-fx="toggle">fx</i></button>
+      </div>
+      <textarea id="formula" class="formula-input" rows="1" spellcheck="false"
+                aria-label="${escapeHtml(t('formula.bar'))}"></textarea>
       <div class="formula__dialog" data-fx-panel>
         <div class="formula__dialog-head">
-          <input type="text" class="formula__search"
-                 placeholder="Поиск функции…" data-fx-search />
+          <span class="formula__dialog-title">${escapeHtml(t('formula.insertFunction'))}</span>
+          <input type="text" class="formula__search" placeholder="${escapeHtml(t('formula.search'))}" data-fx-search />
           <div class="formula__tabs" data-fx-tabs></div>
         </div>
         <div class="formula__dialog-body">
@@ -58,117 +52,173 @@ export class Formula extends ExcelComponent {
 
   init() {
     super.init()
-    this.$formula = this.$root.find('#formula')
-    this.$panel = this.$root.find('[data-fx-panel]')
-    this.$tabs = this.$root.find('[data-fx-tabs]')
-    this.$list = this.$root.find('[data-fx-list]')
-    this.$info = this.$root.find('[data-fx-info]')
-
+    const root = this.$root.$el
+    this.input = root.querySelector('#formula')
+    this.namebox = root.querySelector('[data-namebox]')
+    this.panel = root.querySelector('[data-fx-panel]')
+    this.tabs = root.querySelector('[data-fx-tabs]')
+    this.list = root.querySelector('[data-fx-list]')
+    this.info = root.querySelector('[data-fx-info]')
     this.renderTabs()
     this.renderList()
     this.renderInfo(null)
 
-    this.$on('table:select', $cell => {
-      this.togglePanel(false)
-      this.$formula.text($cell.data.value)
+    this.$on('table:select', info => {
+      this.current = info
+      this.editing = false
+      this.$root.$el.classList.remove('editing')
+      if (document.activeElement !== this.namebox) this.namebox.value = info.ref
+      if (document.activeElement !== this.input) this.setText(info.raw)
     })
-  }
-
-  storeChanged({currentText}) {
-    // не перезаписываем поле, пока юзер в нём печатает (иначе каретка прыгает)
-    if (document.activeElement !== this.$formula.$el) {
-      this.$formula.text(currentText)
+    this.$on('editor:input', text => {
+      this.editing = true
+      this.$root.$el.classList.add('editing')
+      if (document.activeElement !== this.input) this.setText(text)
+    })
+    this.$on('formula:openPanel', () => this.togglePanel(true))
+    this.input.addEventListener('keyup', e => {
+      if (e.key.startsWith('Arrow') || e.key === 'Home' || e.key === 'End') updateAssist(this.input)
+    })
+    this.onDocDown = e => {
+      if (this.panelOpen && !this.panel.contains(e.target) && !e.target.closest('[data-fx="toggle"]')) {
+        this.togglePanel(false)
+      }
     }
+    document.addEventListener('mousedown', this.onDocDown)
   }
 
-  // --- панель функций ---
+  destroy() {
+    document.removeEventListener('mousedown', this.onDocDown)
+    super.destroy()
+  }
+
+  setText(text) {
+    this.input.value = text ?? ''
+    this.fitHeight()
+  }
+
+  fitHeight() {
+    const el = this.input
+    el.style.height = 'auto'
+    const lines = Math.min(6, (el.value.match(/\n/g) || []).length + 1)
+    el.style.height = Math.max(24, lines * 18 + 6) + 'px'
+  }
+
+  // ---------------- диалог функций ----------------
 
   togglePanel(force) {
-    const open = typeof force === 'boolean' ? force : !this.panelOpen
-    this.panelOpen = open
-    if (open) {
-      this.$panel.addClass('open')
+    this.panelOpen = typeof force === 'boolean' ? force : !this.panelOpen
+    this.panel.classList.toggle('open', this.panelOpen)
+    if (this.panelOpen) {
       this.renderList()
-    } else {
-      this.$panel.removeClass('open')
+      this.panel.querySelector('[data-fx-search]').focus()
     }
   }
 
-  filteredFunctions() {
+  filtered() {
     const q = this.search.trim().toLowerCase()
     return FUNCTION_LIST.filter(f => {
-      if (this.category !== 'all' && f.category !== this.category) {
-        return false
-      }
-      if (!q) {
-        return true
-      }
-      return f.name.toLowerCase().includes(q) ||
-        f.description.toLowerCase().includes(q)
+      if (this.category !== 'all' && f.category !== this.category) return false
+      if (!q) return true
+      return f.name.toLowerCase().includes(q) || fnDescription(f.name).toLowerCase().includes(q)
     })
   }
 
   renderTabs() {
-    this.$tabs.html(CATEGORIES.map(c => `
-      <button class="formula__tab ${this.category === c.key ? 'active' : ''}"
-              data-cat="${c.key}">${c.label}</button>
-    `).join(''))
+    const cats = ['all', ...CATEGORIES]
+    this.tabs.innerHTML = cats.map(c => `
+      <button class="formula__tab ${this.category === c ? 'active' : ''}" data-cat="${c}">${escapeHtml(t('fncat.' + c))}</button>
+    `).join('')
   }
 
   renderList() {
-    const items = this.filteredFunctions().map(f => `
-      <div class="formula__fn ${this.selectedFn === f.name ? 'active' : ''}"
-           data-fn="${f.name}">
+    const items = this.filtered().map(f => `
+      <div class="formula__fn ${this.selectedFn === f.name ? 'active' : ''}" data-fn="${f.name}">
         <span class="formula__fn-name" data-fn="${f.name}">${f.name}</span>
-        <span class="formula__fn-cat" data-fn="${f.name}">${CATEGORY_LABELS[f.category]}</span>
+        <span class="formula__fn-cat" data-fn="${f.name}">${escapeHtml(t('fncat.' + f.category))}</span>
       </div>
     `).join('')
-    this.$list.html(items || '<div class="formula__empty">Ничего не найдено</div>')
+    this.list.innerHTML = items || `<div class="formula__empty">${escapeHtml(t('formula.notFound'))}</div>`
   }
 
   renderInfo(name) {
     const f = name && FUNCTION_LIST.find(x => x.name === name)
     if (!f) {
-      this.$info.html('<div class="formula__hint">Выберите функцию из списка</div>')
+      this.info.innerHTML = `<div class="formula__hint">${escapeHtml(t('formula.pick'))}</div>`
       return
     }
-    this.$info.html(`
+    this.info.innerHTML = `
       <div class="formula__info-name">${f.name}</div>
-      <div class="formula__info-syntax">${f.syntax}</div>
-      <div class="formula__info-desc">${f.description}</div>
-      <button class="formula__insert" data-fx-insert>Вставить в формулу</button>
-    `)
+      <div class="formula__info-syntax">${escapeHtml(f.syntax)}</div>
+      <div class="formula__info-desc">${escapeHtml(fnDescription(f.name))}</div>
+      <button class="formula__insert" data-fx-insert>${escapeHtml(t('formula.insert'))}</button>
+    `
   }
 
   insertFunction(name) {
-    const text = `=${name}()`
-    this.$formula.text(text)
-    this.$emit('formula:input', text)
     this.togglePanel(false)
-    this.$formula.focus()
-    placeCaretAt(this.$formula.$el, text.length - 1) // курсор между скобок
+    const el = this.input
+    el.focus()
+    let text = el.value
+    let pos = el.selectionStart ?? text.length
+    if (!text.startsWith('=')) {
+      text = '='
+      pos = 1
+    }
+    const ins = `${name}()`
+    el.value = text.slice(0, pos) + ins + text.slice(pos)
+    el.setSelectionRange(pos + ins.length - 1, pos + ins.length - 1)
+    this.$emit('formula:input', el.value)
+    updateAssist(el)
   }
 
-  // --- обработчики событий ---
+  // ---------------- события ----------------
+
+  onFocusin(e) {
+    if (e.target === this.input) {
+      this.$emit('formula:focus', this.input)
+      this.editing = true
+      this.$root.$el.classList.add('editing')
+    } else if (e.target === this.namebox) {
+      this.namebox.select()
+    }
+  }
+
+  onFocusout(e) {
+    if (e.target === this.input) hideAssist()
+    if (e.target === this.namebox && this.current) this.namebox.value = this.current.ref
+  }
 
   onClick(event) {
     const target = event.target
-
-    if (target.closest('[data-fx-insert]')) {
-      if (this.selectedFn) {
-        this.insertFunction(this.selectedFn)
-      }
+    const fx = target.closest('[data-fx]')?.dataset.fx
+    if (fx === 'toggle') {
+      this.togglePanel()
       return
     }
-
+    if (fx === 'cancel') {
+      this.$emit('formula:cancel')
+      return
+    }
+    if (fx === 'enter') {
+      this.$emit('formula:commit', 'Enter', false, true)
+      return
+    }
+    if (target.closest('[data-fx-insert]')) {
+      if (this.selectedFn) this.insertFunction(this.selectedFn)
+      return
+    }
     const fnEl = target.closest('[data-fn]')
     if (fnEl) {
+      if (this.selectedFn === fnEl.dataset.fn && event.detail > 1) {
+        this.insertFunction(this.selectedFn)
+        return
+      }
       this.selectedFn = fnEl.dataset.fn
       this.renderList()
       this.renderInfo(this.selectedFn)
       return
     }
-
     const catEl = target.closest('[data-cat]')
     if (catEl) {
       this.category = catEl.dataset.cat
@@ -176,23 +226,14 @@ export class Formula extends ExcelComponent {
       this.renderList()
       return
     }
-
-    if (target.closest('[data-fx="toggle"]')) {
-      this.togglePanel()
-      return
-    }
-
-    if (target === this.$formula.$el) {
-      this.togglePanel(false)
-    }
+    if (target === this.input) updateAssist(this.input)
   }
 
   onInput(event) {
-    if (event.target === this.$formula.$el) {
-      const text = $(event.target).text()
-      this.$emit('formula:input', text)
-      // авто-открытие панели функций когда начинаешь формулу с '='
-      this.togglePanel(text.trim().startsWith('='))
+    if (event.target === this.input) {
+      this.fitHeight()
+      this.$emit('formula:input', this.input.value)
+      updateAssist(this.input)
       return
     }
     if (event.target.matches('[data-fx-search]')) {
@@ -202,15 +243,46 @@ export class Formula extends ExcelComponent {
   }
 
   onKeydown(event) {
-    // Enter/Tab завершают ввод только в самой строке формул
-    if (event.target !== this.$formula.$el) {
+    if (event.target === this.namebox) {
+      if (event.key === 'Enter') {
+        event.preventDefault()
+        this.$emit('namebox:goto', this.namebox.value)
+      } else if (event.key === 'Escape') {
+        event.preventDefault()
+        this.namebox.value = this.current ? this.current.ref : ''
+        this.$emit('formula:cancel')
+      }
       return
     }
-    const keys = ['Enter', 'Tab']
-    if (keys.includes(event.key)) {
+    if (event.target.matches('[data-fx-search]')) {
+      if (event.key === 'Escape') this.togglePanel(false)
+      if (event.key === 'Enter') {
+        const first = this.filtered()[0]
+        if (first) this.insertFunction(this.selectedFn || first.name)
+      }
+      return
+    }
+    if (event.target !== this.input) return
+    if (assistKeydown(event)) return
+    if (event.key === 'Enter' && !event.altKey) {
       event.preventDefault()
-      this.togglePanel(false)
-      this.$emit('formula:done')
+      hideAssist()
+      this.$emit('formula:commit', 'Enter', event.shiftKey)
+    } else if (event.key === 'Enter' && event.altKey) {
+      event.preventDefault()
+      const el = this.input
+      const pos = el.selectionStart
+      el.value = el.value.slice(0, pos) + '\n' + el.value.slice(el.selectionEnd)
+      el.setSelectionRange(pos + 1, pos + 1)
+      this.onInput({target: el})
+    } else if (event.key === 'Tab') {
+      event.preventDefault()
+      hideAssist()
+      this.$emit('formula:commit', 'Tab', event.shiftKey)
+    } else if (event.key === 'Escape') {
+      event.preventDefault()
+      hideAssist()
+      this.$emit('formula:cancel')
     }
   }
 }

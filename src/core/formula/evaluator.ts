@@ -1,411 +1,336 @@
-import {expandRange, refToId} from '@core/formula/cellRef'
+// Вычислитель формул поверх AST. Поддерживает:
+//  - ссылки на другие листы (Лист2!A1, 'Мой лист'!A1:B5), открытые диапазоны A:A, 1:1;
+//  - массивы и поэлементные операции (SUMPRODUCT((A1:A5>2)*B1:B5));
+//  - ошибки как значения (IFERROR, ISERROR), ленивые IF/IFS/CHOOSE/AND/OR;
+//  - мемоизацию: каждая ячейка в рамках одного вычислителя считается один раз.
+
+import {parseFormula, OPEN_END} from '@core/formula/parser'
+import type {Node} from '@core/formula/parser'
 import {FUNCTIONS} from '@core/formula/functions'
+import {Matrix} from '@core/formula/matrix'
+import type {Val} from '@core/formula/matrix'
 import {
   FormulaError,
   compareValues,
-  errToString,
   formatValue,
-  toBoolean,
+  rawToValue,
   toNumber,
   toText
 } from '@core/formula/values'
-import type {FormulaValue} from '@core/formula/values'
+import type {CellValue, FormulaValue, Scalar} from '@core/formula/values'
 
-/** Источник сырых значений ячеек по id "row:col". */
+/** Источник сырых значений одного листа (совместимый API). */
 export interface FormulaContext {
   getRaw(id: string): string | undefined
 }
 
-// --- Токенайзер ---
-
-type TokenType =
-  | 'NUMBER' | 'STRING' | 'NAME' | 'OP'
-  | 'LPAREN' | 'RPAREN' | 'ARGSEP' | 'COLON'
-
-interface Token {
-  type: TokenType
-  value: string
+/** Источник данных книги для вычислителя. */
+export interface WorkbookSource {
+  /** Индекс листа по имени (без учёта регистра) или -1. */
+  sheetIndex(name: string): number
+  raw(sheet: number, row: number, col: number): string | undefined
+  /** Заполненная область листа (для обрезки A:A). */
+  size(sheet: number): {rows: number; cols: number}
 }
 
-function tokenize(input: string): Token[] {
-  const tokens: Token[] = []
-  let i = 0
-  while (i < input.length) {
-    const ch = input[i]
-    if (ch === ' ' || ch === '\t' || ch === '\n') {
-      i++
-      continue
-    }
-    if (ch >= '0' && ch <= '9' || ch === '.') {
-      let num = ''
-      while (i < input.length && (input[i] >= '0' && input[i] <= '9' || input[i] === '.')) {
-        num += input[i]
-        i++
-      }
-      tokens.push({type: 'NUMBER', value: num})
-      continue
-    }
-    if (input.startsWith('#REF!', i)) {
-      throw new FormulaError('REF', 'Reference was deleted')
-    }
-    if (ch === '"') {
-      i++
-      let s = ''
-      while (i < input.length && input[i] !== '"') {
-        s += input[i]
-        i++
-      }
-      if (i >= input.length) {
-        throw new FormulaError('ERROR', 'Unterminated string')
-      }
-      i++ // закрывающая "
-      tokens.push({type: 'STRING', value: s})
-      continue
-    }
-    if (/[A-Za-zА-Яа-я_$]/.test(ch)) {
-      let name = ''
-      while (i < input.length && /[A-Za-zА-Яа-я0-9_.$]/.test(input[i])) {
-        name += input[i]
-        i++
-      }
-      tokens.push({type: 'NAME', value: name})
-      continue
-    }
-    if (ch === '(') {
-      tokens.push({type: 'LPAREN', value: ch}); i++; continue
-    }
-    if (ch === ')') {
-      tokens.push({type: 'RPAREN', value: ch}); i++; continue
-    }
-    if (ch === ',' || ch === ';') {
-      tokens.push({type: 'ARGSEP', value: ch}); i++; continue
-    }
-    if (ch === ':') {
-      tokens.push({type: 'COLON', value: ch}); i++; continue
-    }
-    // двусимвольные операторы сравнения
-    if (ch === '<' && input[i + 1] === '=') {
-      tokens.push({type: 'OP', value: '<='}); i += 2; continue
-    }
-    if (ch === '<' && input[i + 1] === '>') {
-      tokens.push({type: 'OP', value: '<>'}); i += 2; continue
-    }
-    if (ch === '>' && input[i + 1] === '=') {
-      tokens.push({type: 'OP', value: '>='}); i += 2; continue
-    }
-    if ('+-*/^%&=<>'.includes(ch)) {
-      tokens.push({type: 'OP', value: ch}); i++; continue
-    }
-    throw new FormulaError('ERROR', `Unexpected character: ${ch}`)
-  }
-  return tokens
+/** Контекст вызова функции: ленивые аргументы и доступ к вычислителю. */
+export interface CallContext {
+  ev: Evaluator
+  sheet: number
+  /** Ячейка, в которой считается формула (для ROW()/COLUMN() без аргументов). */
+  row: number
+  col: number
+  /** Вычислить узел-аргумент. */
+  arg(node: Node): Val
 }
 
-// --- Парсер (рекурсивный спуск) с приоритетами Excel ---
+export class Evaluator {
+  private memo = new Map<string, CellValue>()
+  private visiting = new Set<string>()
+  private sizes = new Map<number, {rows: number; cols: number}>()
 
-class Parser {
-  private pos = 0
+  constructor(readonly src: WorkbookSource) {}
 
-  constructor(
-    private readonly tokens: Token[],
-    private readonly ctx: FormulaContext,
-    private readonly visiting: Set<string>
-  ) {}
-
-  parse(): FormulaValue {
-    const value = this.comparison()
-    if (this.pos < this.tokens.length) {
-      throw new FormulaError('ERROR', 'Unexpected trailing tokens')
+  /** Значение ячейки (с вычислением формулы). */
+  cell(sheet: number, row: number, col: number): CellValue {
+    const key = `${sheet}:${row}:${col}`
+    const hit = this.memo.get(key)
+    if (hit !== undefined || this.memo.has(key)) {
+      return hit as CellValue
     }
-    return value
-  }
-
-  private peek(): Token | undefined {
-    return this.tokens[this.pos]
-  }
-
-  private at(offset: number): Token | undefined {
-    return this.tokens[this.pos + offset]
-  }
-
-  private isOp(...ops: string[]): boolean {
-    const t = this.peek()
-    return !!t && t.type === 'OP' && ops.includes(t.value)
-  }
-
-  // сравнения (=, <>, <, >, <=, >=) — низший приоритет, результат boolean
-  private comparison(): FormulaValue {
-    let left = this.concat()
-    while (this.isOp('=', '<>', '<', '>', '<=', '>=')) {
-      const op = this.tokens[this.pos++].value
-      const right = this.concat()
-      const c = compareValues(left, right)
-      switch (op) {
-        case '=': left = c === 0; break
-        case '<>': left = c !== 0; break
-        case '<': left = c < 0; break
-        case '>': left = c > 0; break
-        case '<=': left = c <= 0; break
-        case '>=': left = c >= 0; break
-      }
-    }
-    return left
-  }
-
-  // конкатенация &
-  private concat(): FormulaValue {
-    let left = this.additive()
-    while (this.isOp('&')) {
-      this.pos++
-      const right = this.additive()
-      left = toText(left) + toText(right)
-    }
-    return left
-  }
-
-  private additive(): FormulaValue {
-    let left = this.multiplicative()
-    while (this.isOp('+', '-')) {
-      const op = this.tokens[this.pos++].value
-      const right = this.multiplicative()
-      left = op === '+' ? toNumber(left) + toNumber(right) : toNumber(left) - toNumber(right)
-    }
-    return left
-  }
-
-  private multiplicative(): FormulaValue {
-    let left = this.power()
-    while (this.isOp('*', '/')) {
-      const op = this.tokens[this.pos++].value
-      const right = this.power()
-      if (op === '*') {
-        left = toNumber(left) * toNumber(right)
-      } else {
-        const d = toNumber(right)
-        if (d === 0) {
-          throw new FormulaError('DIV/0', 'Division by zero')
-        }
-        left = toNumber(left) / d
-      }
-    }
-    return left
-  }
-
-  // степень ^ (право-ассоциативно)
-  private power(): FormulaValue {
-    const left = this.unary()
-    if (this.isOp('^')) {
-      this.pos++
-      const right = this.power()
-      return Math.pow(toNumber(left), toNumber(right))
-    }
-    return left
-  }
-
-  private unary(): FormulaValue {
-    if (this.isOp('-')) {
-      this.pos++
-      return -toNumber(this.unary())
-    }
-    if (this.isOp('+')) {
-      this.pos++
-      return this.unary()
-    }
-    return this.postfix()
-  }
-
-  // постфиксный процент: 50% -> 0.5
-  private postfix(): FormulaValue {
-    let value = this.primary()
-    while (this.isOp('%')) {
-      this.pos++
-      value = toNumber(value) / 100
-    }
-    return value
-  }
-
-  private primary(): FormulaValue {
-    const t = this.peek()
-    if (!t) {
-      throw new FormulaError('ERROR', 'Unexpected end of formula')
-    }
-    if (t.type === 'NUMBER') {
-      this.pos++
-      const n = parseFloat(t.value)
-      if (isNaN(n)) {
-        throw new FormulaError('ERROR', `Bad number: ${t.value}`)
-      }
-      return n
-    }
-    if (t.type === 'STRING') {
-      this.pos++
-      return t.value
-    }
-    if (t.type === 'LPAREN') {
-      this.pos++
-      const v = this.comparison()
-      if (this.peek()?.type !== 'RPAREN') {
-        throw new FormulaError('ERROR', 'Expected )')
-      }
-      this.pos++
+    const raw = this.src.raw(sheet, row, col)
+    if (raw == null || raw === '' || !raw.startsWith('=')) {
+      const v = rawToValue(raw)
+      this.memo.set(key, v)
       return v
     }
-    if (t.type === 'NAME') {
-      if (this.at(1)?.type === 'LPAREN') {
-        return this.functionCall()
-      }
-      const upper = t.value.toUpperCase()
-      if (upper === 'TRUE') {
-        this.pos++
-        return true
-      }
-      if (upper === 'FALSE') {
-        this.pos++
-        return false
-      }
-      this.pos++
-      return this.cellValue(t.value)
+    if (this.visiting.has(key)) {
+      return new FormulaError('CIRC', 'Circular reference')
     }
-    throw new FormulaError('ERROR', `Unexpected token: ${t.value}`)
+    const body = raw.slice(1)
+    if (body.trim() === '') {
+      this.memo.set(key, null)
+      return null
+    }
+    this.visiting.add(key)
+    let result: CellValue
+    try {
+      const v = this.evalNode(parseFormula(body), sheet, row, col)
+      result = v instanceof Matrix ? v.get(0, 0) : v
+      // формула, ссылающаяся на пустую ячейку, показывает 0 (как в Excel)
+      if (result === null) result = 0
+    } catch (e) {
+      result = e instanceof FormulaError ? e : new FormulaError('ERROR', String(e))
+    } finally {
+      this.visiting.delete(key)
+    }
+    // циклическую ссылку не кэшируем внутри цикла — иначе «застрянет» частичный результат
+    this.memo.set(key, result)
+    return result
   }
 
-  private functionCall(): FormulaValue {
-    const name = this.tokens[this.pos].value.toUpperCase()
-    const fn = FUNCTIONS[name]
-    if (!fn) {
-      throw new FormulaError('NAME', `Unknown function: ${name}`)
+  /** Вычисляет произвольное выражение в контексте ячейки (sheet,row,col). */
+  expression(body: string, sheet = 0, row = 0, col = 0): Val {
+    return this.evalNode(parseFormula(body), sheet, row, col)
+  }
+
+  sheetSize(sheet: number): {rows: number; cols: number} {
+    let s = this.sizes.get(sheet)
+    if (!s) {
+      s = this.src.size(sheet)
+      this.sizes.set(sheet, s)
     }
-    this.pos += 2 // NAME + LPAREN
-    const args: FormulaValue[][] = []
-    const lazy = name === 'IF'
-    const errors: Array<unknown> = []
-    // у IF ошибка в невыбранной ветке не должна ломать результат: IF(B1=0;0;A1/B1)
-    const arg = () => {
-      if (!lazy) {
-        return this.parseArg()
+    return s
+  }
+
+  private resolveSheet(name: string | undefined, current: number): number {
+    if (name === undefined) {
+      return current
+    }
+    const idx = this.src.sheetIndex(name)
+    if (idx < 0) {
+      throw new FormulaError('REF', `No sheet ${name}`)
+    }
+    return idx
+  }
+
+  /** Матрица-ссылка на диапазон (значения тянутся лениво). */
+  rangeMatrix(sheet: number, r1: number, c1: number, r2: number, c2: number): Matrix {
+    if (r2 >= OPEN_END || c2 >= 16383) {
+      const size = this.sheetSize(sheet)
+      if (r2 >= OPEN_END) r2 = Math.max(r1, size.rows - 1)
+      if (c2 >= 16383) c2 = Math.max(c1, size.cols - 1)
+    }
+    return Matrix.ref(this, sheet, r1, c1, r2, c2)
+  }
+
+  evalNode(node: Node, sheet: number, row: number, col: number): Val {
+    switch (node.k) {
+      case 'num': return node.v
+      case 'str': return node.v
+      case 'bool': return node.v
+      case 'err': throw node.code
+      case 'ref': {
+        const s = this.resolveSheet(node.sheet, sheet)
+        return Matrix.ref(this, s, node.row, node.col, node.row, node.col)
       }
-      const start = this.pos
-      try {
-        errors[args.length] = undefined
-        return this.parseArg()
-      } catch (e) {
-        if (!(e instanceof FormulaError)) {
-          throw e
+      case 'range': {
+        const s = this.resolveSheet(node.sheet, sheet)
+        return this.rangeMatrix(s, node.r1, node.c1, node.r2, node.c2)
+      }
+      case 'name':
+        throw new FormulaError('NAME', `Unknown name: ${node.name}`)
+      case 'array': {
+        const data = node.rows.map(r => r.map(n => scalarOf(this.evalNode(n, sheet, row, col))))
+        return Matrix.of(data)
+      }
+      case 'un': {
+        const v = this.evalNode(node.a, sheet, row, col)
+        return node.op === '-' ? map1(v, x => -toNumber(x)) : map1(v, x => toNumber(x))
+      }
+      case 'pct':
+        return map1(this.evalNode(node.a, sheet, row, col), x => toNumber(x) / 100)
+      case 'bin': {
+        const a = this.evalNode(node.a, sheet, row, col)
+        const b = this.evalNode(node.b, sheet, row, col)
+        return map2(a, b, binOp(node.op))
+      }
+      case 'call': {
+        const fn = FUNCTIONS[node.name]
+        if (!fn) {
+          throw new FormulaError('NAME', `Unknown function: ${node.name}`)
         }
-        errors[args.length] = e
-        this.pos = start
-        this.skipArg()
-        return [0]
+        const ctx: CallContext = {
+          ev: this, sheet, row, col,
+          arg: n => this.evalNode(n, sheet, row, col)
+        }
+        if (fn.lazy) {
+          return fn.lazy(node.args, ctx)
+        }
+        const args = node.args.map(n => {
+          try {
+            return this.evalNode(n, sheet, row, col)
+          } catch (e) {
+            if (e instanceof FormulaError) return e
+            throw e
+          }
+        })
+        return fn.apply!(args, ctx)
       }
     }
-    if (this.peek()?.type !== 'RPAREN') {
-      args.push(arg())
-      while (this.peek()?.type === 'ARGSEP') {
-        this.pos++
-        args.push(arg())
-      }
-    }
-    if (this.peek()?.type !== 'RPAREN') {
-      throw new FormulaError('ERROR', 'Expected )')
-    }
-    this.pos++
-    if (lazy) {
-      // ошибка в условии — всегда ошибка; в ветке — только если ветка выбрана
-      const chosen = errors[0] ? 0 : toBoolean(args[0][0]) ? 1 : 2
-      if (errors[chosen]) {
-        throw errors[chosen]
-      }
-    }
-    return fn.apply(args)
   }
+}
 
-  // пропускает токены аргумента до ',' или ')' на нулевой глубине скобок
-  private skipArg(): void {
-    let depth = 0
-    while (this.pos < this.tokens.length) {
-      const t = this.tokens[this.pos].type
-      if (t === 'LPAREN') depth++
-      else if (t === 'RPAREN') {
-        if (depth === 0) return
-        depth--
-      } else if (t === 'ARGSEP' && depth === 0) return
-      this.pos++
-    }
-  }
+/** Скаляр из значения (матрица -> левый верхний элемент; ошибка бросается). */
+export function scalarOf(v: Val): Scalar {
+  const x = v instanceof Matrix ? v.get(0, 0) : v
+  if (x instanceof FormulaError) throw x
+  return x
+}
 
-  // один аргумент функции -> массив значений (диапазон даёт много)
-  private parseArg(): FormulaValue[] {
-    if (
-      this.peek()?.type === 'NAME' &&
-      this.at(1)?.type === 'COLON' &&
-      this.at(2)?.type === 'NAME'
-    ) {
-      const from = this.tokens[this.pos].value
-      const to = this.tokens[this.pos + 2].value
-      this.pos += 3
-      const ids = expandRange(from, to)
-      if (!ids.length) {
-        throw new FormulaError('REF', `Bad range: ${from}:${to}`)
-      }
-      return ids.map(id => this.cellValueById(id))
-    }
-    return [this.comparison()]
-  }
-
-  private cellValue(ref: string): FormulaValue {
-    const id = refToId(ref)
-    if (!id) {
-      throw new FormulaError('NAME', `Unknown name: ${ref}`)
-    }
-    return this.cellValueById(id)
-  }
-
-  private cellValueById(id: string): FormulaValue {
-    if (this.visiting.has(id)) {
-      throw new FormulaError('CIRC', 'Circular reference')
-    }
-    const raw = this.ctx.getRaw(id)
-    if (raw == null || raw === '') {
-      return ''
-    }
-    if (raw.startsWith('=')) {
-      this.visiting.add(id)
+function map1(v: Val, f: (x: CellValue) => CellValue): Val {
+  if (v instanceof Matrix) {
+    return v.map(x => {
       try {
-        return new Parser(tokenize(raw.slice(1)), this.ctx, this.visiting).parse()
-      } finally {
-        this.visiting.delete(id)
+        return f(x)
+      } catch (e) {
+        if (e instanceof FormulaError) return e
+        throw e
+      }
+    })
+  }
+  return f(v) as Val
+}
+
+/** Поэлементная операция с «растягиванием» скаляра и 1xN/Nx1 как в Excel. */
+function map2(a: Val, b: Val, f: (x: CellValue, y: CellValue) => CellValue): Val {
+  if (!(a instanceof Matrix) && !(b instanceof Matrix)) {
+    return f(a, b) as Val
+  }
+  const ma = a instanceof Matrix ? a : Matrix.of([[a]])
+  const mb = b instanceof Matrix ? b : Matrix.of([[b]])
+  // обе 1x1 — это просто ссылки на ячейки, результат скалярный
+  if (ma.rows === 1 && ma.cols === 1 && mb.rows === 1 && mb.cols === 1) {
+    return f(ma.get(0, 0), mb.get(0, 0)) as Val
+  }
+  const rows = Math.max(ma.rows, mb.rows)
+  const cols = Math.max(ma.cols, mb.cols)
+  const pick = (m: Matrix, r: number, c: number): CellValue => {
+    const rr = m.rows === 1 ? 0 : r
+    const cc = m.cols === 1 ? 0 : c
+    return rr < m.rows && cc < m.cols ? m.get(rr, cc) : new FormulaError('NA')
+  }
+  const out: CellValue[][] = []
+  for (let r = 0; r < rows; r++) {
+    const line: CellValue[] = []
+    for (let c = 0; c < cols; c++) {
+      try {
+        line.push(f(pick(ma, r, c), pick(mb, r, c)))
+      } catch (e) {
+        if (!(e instanceof FormulaError)) throw e
+        line.push(e)
       }
     }
-    return rawToValue(raw)
+    out.push(line)
+  }
+  return Matrix.of(out)
+}
+
+function binOp(op: string): (x: CellValue, y: CellValue) => CellValue {
+  switch (op) {
+    case '+': return (x, y) => toNumber(x) + toNumber(y)
+    case '-': return (x, y) => toNumber(x) - toNumber(y)
+    case '*': return (x, y) => toNumber(x) * toNumber(y)
+    case '/': return (x, y) => {
+      const a = toNumber(x)
+      const d = toNumber(y)
+      if (d === 0) throw new FormulaError('DIV/0', 'Division by zero')
+      return a / d
+    }
+    case '^': return (x, y) => {
+      const r = Math.pow(toNumber(x), toNumber(y))
+      if (!isFinite(r)) throw new FormulaError('NUM')
+      return r
+    }
+    case '&': return (x, y) => toText(x) + toText(y)
+    case '=': return (x, y) => compareValues(x, y) === 0
+    case '<>': return (x, y) => compareValues(x, y) !== 0
+    case '<': return (x, y) => compareValues(x, y) < 0
+    case '>': return (x, y) => compareValues(x, y) > 0
+    case '<=': return (x, y) => compareValues(x, y) <= 0
+    case '>=': return (x, y) => compareValues(x, y) >= 0
+    default: return () => {
+      throw new FormulaError('ERROR', `Unknown operator ${op}`)
+    }
   }
 }
 
-/** Превращает сырой текст ячейки в значение: число если числовое, иначе строка. */
-function rawToValue(raw: string): FormulaValue {
-  const t = raw.trim()
-  if (t === '') {
-    return ''
+// --- адаптеры ---
+
+/** Источник для одного листа из старого контекста {getRaw}. */
+function singleSheetSource(ctx: FormulaContext): WorkbookSource {
+  return {
+    sheetIndex: () => -1,
+    raw: (_s, r, c) => ctx.getRaw(`${r}:${c}`),
+    size: () => ({rows: 1000, cols: 100})
   }
-  const n = Number(t)
-  if (!Number.isNaN(n)) {
-    return n
-  }
-  return raw
 }
 
-/** Вычисляет выражение (без ведущего '='). Бросает FormulaError при ошибке. */
-export function evaluate(
-    expr: string,
-    ctx: FormulaContext,
-    visiting: Set<string> = new Set()
-): FormulaValue {
-  return new Parser(tokenize(expr), ctx, visiting).parse()
+/** Данные листа в формате стора. */
+export interface SheetLike {
+  name: string
+  dataState: Record<string, string>
+}
+
+/** Источник для книги (массив листов из стора). */
+export function workbookSource(sheets: SheetLike[]): WorkbookSource {
+  return {
+    sheetIndex(name) {
+      const low = name.toLowerCase()
+      return sheets.findIndex(s => s.name.toLowerCase() === low)
+    },
+    raw: (s, r, c) => sheets[s]?.dataState[`${r}:${c}`],
+    size(s) {
+      let rows = 0
+      let cols = 0
+      for (const id of Object.keys(sheets[s]?.dataState || {})) {
+        const i = id.indexOf(':')
+        const r = +id.slice(0, i)
+        const c = +id.slice(i + 1)
+        if (r + 1 > rows) rows = r + 1
+        if (c + 1 > cols) cols = c + 1
+      }
+      return {rows, cols}
+    }
+  }
+}
+
+/** Вычислитель для всей книги. */
+export function createEvaluator(sheets: SheetLike[]): Evaluator {
+  return new Evaluator(workbookSource(sheets))
+}
+
+const ctxEvaluators = new WeakMap<FormulaContext, Evaluator>()
+
+function evaluatorFor(ctx: FormulaContext): Evaluator {
+  let ev = ctxEvaluators.get(ctx)
+  if (!ev) {
+    ev = new Evaluator(singleSheetSource(ctx))
+    ctxEvaluators.set(ctx, ev)
+  }
+  return ev
+}
+
+/** Вычисляет выражение (без '=') в контексте одного листа. Бросает FormulaError. */
+export function evaluate(expr: string, ctx: FormulaContext): FormulaValue {
+  const v = new Evaluator(singleSheetSource(ctx)).expression(expr)
+  const s = scalarOf(v)
+  return s === null ? 0 : s
 }
 
 /**
- * Отображаемое значение ячейки по её id.
- * Текст возвращается как есть; формула (с '=') вычисляется; ошибки -> #...,
- * пустая формула ("=") -> пустая строка.
+ * Отображаемое значение ячейки по id "row:col" (формат «Общий»).
+ * Внимание: результаты кэшируются на объекте ctx — создавайте новый ctx после изменения данных.
  */
 export function evaluateCell(id: string, ctx: FormulaContext): string {
   const raw = ctx.getRaw(id)
@@ -415,13 +340,6 @@ export function evaluateCell(id: string, ctx: FormulaContext): string {
   if (!raw.startsWith('=')) {
     return raw
   }
-  const body = raw.slice(1)
-  if (body.trim() === '') {
-    return ''
-  }
-  try {
-    return formatValue(evaluate(body, ctx, new Set<string>([id])))
-  } catch (e) {
-    return errToString(e)
-  }
+  const [r, c] = id.split(':').map(Number)
+  return formatValue(evaluatorFor(ctx).cell(0, r, c))
 }

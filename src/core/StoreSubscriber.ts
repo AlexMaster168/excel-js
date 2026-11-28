@@ -21,7 +21,8 @@ export class StoreSubscriber {
     this.prevState = this.store.getState()
     this.sub = this.store.subscribe(state => {
       ;(Object.keys(state) as Array<keyof AppState>).forEach(key => {
-        if (!isEqual(this.prevState[key], state[key])) {
+        // иммутабельный стор: одинаковая ссылка = без изменений (дёшево для больших листов)
+        if (this.prevState[key] !== state[key] && !isEqual(this.prevState[key], state[key])) {
           components.forEach(component => {
             if (component.isWatching(key)) {
               const changes = {[key]: state[key]} as Partial<AppState>

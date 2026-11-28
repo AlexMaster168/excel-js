@@ -1,84 +1,177 @@
 import {describe, expect, it} from 'vitest'
-import {buildWorkbook, toExcelFormula} from '@core/xlsx/export'
-import {convertFormula, parseXlsxFile} from '@core/xlsx/import'
+import {readFileSync} from 'node:fs'
+import {resolve} from 'node:path'
+import {exportXlsxBuffer, sheetToCsv, toExcelFormula} from '@core/xlsx/export'
+import {parseSpreadsheetFile} from '@core/xlsx/import'
 import {parseCsv} from '@core/xlsx/csv'
+import {applyTint, parseThemeColors, resolveColor} from '@core/xlsx/theme'
 import {emptySheet} from '@/redux/initialState'
-import type {AppState} from '@/redux/types'
+import type {AppState, SheetState} from '@/redux/types'
+import {SheetDisplay} from '@core/format/display'
+import {setFormatLocale} from '@core/format/numfmt'
 
-function doc(data: Record<string, string>): AppState {
-  const sheet = emptySheet('Данные')
-  sheet.dataState = data
+function doc(...sheets: SheetState[]): AppState {
   return {
     title: 'T', openedDate: '', currentText: '', currentStyles: {},
-    activeSheet: 0, sheets: [sheet]
+    activeSheet: 0, sheets
   }
 }
 
-async function roundtrip(state: AppState) {
-  const {XLSX, wb} = await buildWorkbook(state)
-  const buf = XLSX.write(wb, {type: 'array', bookType: 'xlsx'}) as ArrayBuffer
-  return parseXlsxFile(new File([buf], 'book.xlsx'))
+function sheetWith(data: Record<string, string>, name = 'Данные'): SheetState {
+  const s = emptySheet(name)
+  s.dataState = data
+  return s
 }
 
-describe('xlsx roundtrip', () => {
-  it('сохраняет позиции (A1 остаётся A1), без заголовков-сдвига', async () => {
-    const res = await roundtrip(doc({'0:0': 'Имя', '1:0': 'Аня', '1:1': '5', '2:2': 'x'}))
-    expect(res.sheets[0].dataState).toEqual({'0:0': 'Имя', '1:0': 'Аня', '1:1': '5', '2:2': 'x'})
-    expect(res.sheets[0].colTitles).toEqual({})
+async function roundtrip(state: AppState) {
+  const buf = await exportXlsxBuffer(state)
+  return parseSpreadsheetFile(new File([buf], 'book.xlsx'))
+}
+
+describe('xlsx: круговой экспорт/импорт', () => {
+  it('позиции 1:1, текст, числа, ведущие нули', async () => {
+    const res = await roundtrip(doc(sheetWith({'0:0': 'Имя', '1:0': 'Аня', '1:1': '5', '2:2': "'007"})))
+    expect(res.sheets[0].dataState).toEqual({'0:0': 'Имя', '1:0': 'Аня', '1:1': '5', '2:2': "'007"})
   })
 
-  it('формулы выгружаются живыми и возвращаются формулами', async () => {
-    const res = await roundtrip(doc({'0:0': '2', '1:0': '3', '2:0': '=sum(a1:a2)'}))
+  it('формулы живые, ; -> ,, ссылки на листы и _xlfn.', async () => {
+    const a = sheetWith({'0:0': '2', '1:0': '3', '2:0': '=sum(a1:a2)', '3:0': '=XLOOKUP(3;A1:A2;A1:A2)'}, 'Лист1')
+    const b = sheetWith({'0:0': "='Лист1'!A3*10"}, 'Итоги')
+    const res = await roundtrip(doc(a, b))
     expect(res.sheets[0].dataState['2:0']).toBe('=SUM(A1:A2)')
+    expect(res.sheets[0].dataState['3:0']).toBe('=XLOOKUP(3,A1:A2,A1:A2)')
+    expect(res.sheets[1].dataState['0:0']).toBe("='Лист1'!A3*10")
+    expect(res.warnings).toEqual([])
   })
 
-  it('не портит строки вроде 007 и сохраняет даты', async () => {
-    const res = await roundtrip(doc({'0:0': '007', '0:1': '05.01.2024', '0:2': '15%'}))
-    expect(res.sheets[0].dataState['0:0']).toBe('007')
-    expect(res.sheets[0].dataState['0:1']).toBe('05.01.2024')
-    expect(res.sheets[0].dataState['0:2']).toBe('0.15')
+  it('даты, проценты и логика типизируются, но выглядят так же', async () => {
+    const res = await roundtrip(doc(sheetWith({'0:0': '05.01.2024', '0:1': '15%', '0:2': 'TRUE', '0:3': '14:30'})))
+    const s = res.sheets[0]
+    expect(s.dataState['0:0']).toBe('05.01.2024')
+    expect(s.stylesState['0:0'].numFmt).toBe('dd.mm.yyyy')
+    expect(s.dataState['0:1']).toBe('0.15')
+    expect(s.stylesState['0:1'].numFmt).toBe('0%')
+    expect(s.dataState['0:2']).toBe('TRUE')
+    expect(s.dataState['0:3']).toBe('14:30')
   })
 
-  it('объединённые ячейки переживают круг, значение только у главной', async () => {
-    const state = doc({'0:0': 'Шапка'})
-    state.sheets[0].merges = [{r1: 0, c1: 0, r2: 1, c2: 2}]
-    const res = await roundtrip(state)
-    expect(res.sheets[0].merges).toEqual([{r1: 0, c1: 0, r2: 1, c2: 2}])
-    expect(res.sheets[0].dataState).toEqual({'0:0': 'Шапка'})
-  })
-
-  it('стили: жирный/цвет/заливка пишутся, заливка читается', async () => {
-    const state = doc({'0:0': 'x'})
-    state.sheets[0].stylesState = {
-      '0:0': {fontWeight: 'bold', color: '#ff0000', backgroundColor: '#ffff00', textAlign: 'center'},
-      '1:1': {backgroundColor: 'rgb(0, 128, 255)'}
+  it('все стили переживают круг', async () => {
+    const s = sheetWith({'0:0': 'x', '1:1': '1234.5'})
+    s.stylesState = {
+      '0:0': {
+        fontWeight: 'bold', fontStyle: 'italic', textDecoration: 'underline line-through',
+        color: '#FF0000', backgroundColor: '#FFFF00', textAlign: 'center', verticalAlign: 'top',
+        wrap: true, fontSize: '14pt', fontFamily: 'Arial',
+        border: {bottom: {style: 'medium', color: '#0000FF'}, left: {style: 'thin', color: '#000000'}}
+      },
+      '1:1': {numFmt: '#,##0.00 "₽"'},
+      '3:3': {backgroundColor: 'rgb(0, 128, 255)'}
     }
-    const {XLSX, wb} = await buildWorkbook(state)
-    const cell = wb.Sheets['Данные']['A1']
-    expect(cell.s.font).toMatchObject({bold: true, color: {rgb: 'FF0000'}})
-    expect(cell.s.alignment).toEqual({horizontal: 'center'})
-    const buf = XLSX.write(wb, {type: 'array', bookType: 'xlsx'}) as ArrayBuffer
-    const res = await parseXlsxFile(new File([buf], 'b.xlsx'))
-    expect(res.sheets[0].stylesState['0:0']).toEqual({backgroundColor: '#FFFF00'})
-    expect(res.sheets[0].stylesState['1:1']).toEqual({backgroundColor: '#0080FF'})
+    const res = await roundtrip(doc(s))
+    expect(res.sheets[0].stylesState['0:0']).toEqual(s.stylesState['0:0'])
+    expect(res.sheets[0].stylesState['1:1']).toEqual({numFmt: '#,##0.00 "₽"'})
+    expect(res.sheets[0].stylesState['3:3']).toEqual({backgroundColor: '#0080FF'})
   })
 
-  it('ширина столбца переживает круг', async () => {
-    const state = doc({'0:0': '1'})
-    state.sheets[0].colState = {'0': 200}
-    const res = await roundtrip(state)
-    expect(res.sheets[0].colState[0]).toBe(200)
+  it('объединения, размеры и закрепление', async () => {
+    const s = sheetWith({'0:0': 'Шапка'})
+    s.merges = [{r1: 0, c1: 0, r2: 1, c2: 2}]
+    s.colState = {'0': 200, '3': 61}
+    s.rowState = {'2': 40}
+    s.freeze = {rows: 1, cols: 2}
+    const res = await roundtrip(doc(s))
+    const out = res.sheets[0]
+    expect(out.merges).toEqual([{r1: 0, c1: 0, r2: 1, c2: 2}])
+    expect(out.dataState).toEqual({'0:0': 'Шапка'})
+    expect(out.colState[0]).toBe(200)
+    expect(out.colState[3]).toBe(61)
+    expect(out.rowState[2]).toBe(40)
+    expect(out.freeze).toEqual({rows: 1, cols: 2})
+  })
+
+  it('оформление таблиц-объектов вшивается в стили', async () => {
+    const s = sheetWith({'0:0': 'A', '1:0': '1'})
+    s.tables = [{id: 't', name: 'T', range: {r1: 0, c1: 0, r2: 2, c2: 1}}]
+    const res = await roundtrip(doc(s))
+    expect(res.sheets[0].stylesState['0:0']).toMatchObject({fontWeight: 'bold', backgroundColor: '#3C74FF', color: '#FFFFFF'})
+    expect(res.sheets[0].stylesState['2:1'].border?.bottom?.style).toBe('medium')
   })
 })
 
-describe('convertFormula', () => {
-  it('отвергает чужие листы и неизвестные функции', () => {
-    expect(convertFormula('Sheet2!A1+1')).toBeNull()
-    expect(convertFormula('VLOOKUP(A1,B1:C2,2,0)')).toBeNull()
-    expect(convertFormula('SUM($A$1:B2)')).toBe('=SUM($A$1:B2)')
+describe('xlsx: файл, сохранённый настоящим Excel', () => {
+  const fixture = resolve(import.meta.dirname, '__fixtures__/excel-made.xlsx')
+  const load = () => parseSpreadsheetFile(new File([readFileSync(fixture)], 'excel-made.xlsx'))
+
+  it('значения, формулы (в т.ч. VLOOKUP, IFERROR, SUMIF, shared, другой лист)', async () => {
+    const res = await load()
+    const [sales, ref] = res.sheets
+    expect(res.sheets.map(s => s.name)).toEqual(['Продажи', 'Справка'])
+    expect(sales.dataState['2:3']).toBe('=B3*C3')
+    expect(sales.dataState['7:3']).toBe('=SUM(D3:D7)')
+    expect(sales.dataState['8:3']).toBe('=VLOOKUP("Сливы",A3:D7,4,FALSE)')
+    expect(sales.dataState['10:3']).toBe('=IFERROR(1/0,"нет")')
+    expect(sales.dataState['11:3']).toBe('=COUNTIF(C3:C7,">5")')
+    expect(sales.dataState['12:3']).toBe('=SUMIF(A3:A7,"Груши",D3:D7)')
+    expect(ref.dataState['0:0']).toBe('=Продажи!D8*2')
+    expect(ref.dataState['1:2']).toBe('=ROW()*2') // shared formula
+    expect(ref.dataState['1:0']).toBe("'007")
+    expect(ref.dataState['4:1']).toBe('Перенос\nстроки')
+    expect(ref.dataState['3:1']).toBe('05.03.2024 14:30')
+    expect(res.warnings).toEqual([])
   })
-  it('toExcelFormula: ; -> , и верхний регистр вне строк', () => {
+
+  it('стили: шрифт, тема-заливка, подчёркивание, рамка, перенос, форматы', async () => {
+    const [sales, ref] = (await load()).sheets
+    expect(sales.stylesState['0:0']).toMatchObject({fontWeight: 'bold', fontSize: '16pt', textAlign: 'center'})
+    expect(sales.stylesState['1:0']).toMatchObject({fontWeight: 'bold', color: '#FFFFFF', backgroundColor: '#4F81BD'})
+    expect(sales.stylesState['2:0']).toMatchObject({textDecoration: 'underline', color: '#FF0000'})
+    expect(sales.stylesState['7:0']).toMatchObject({fontStyle: 'italic', border: {top: {style: 'medium', color: '#000000'}}})
+    expect(sales.stylesState['7:3'].backgroundColor).toBe('#FFFF00')
+    expect(sales.stylesState['2:1'].numFmt).toBe('#,##0.00" ₽"')
+    expect(sales.stylesState['2:5'].numFmt).toBe('0.0%')
+    expect(ref.stylesState['4:1']).toMatchObject({wrap: true, verticalAlign: 'top'})
+  })
+
+  it('объединение, ширина, высота, закрепление', async () => {
+    const [sales] = (await load()).sheets
+    expect(sales.merges).toEqual([{r1: 0, c1: 0, r2: 0, c2: 3}])
+    expect(sales.colState[0]).toBe(159)
+    expect(sales.rowState[0]).toBe(40)
+    expect(sales.freeze).toEqual({rows: 2, cols: 0})
+  })
+
+  it('показывается как в Excel', async () => {
+    setFormatLocale({decimal: ',', group: ' ', dateOrder: 'dmy'})
+    const {sheets} = await load()
+    const d = new SheetDisplay(sheets)
+    expect(d.cell(0, 2, 1).text).toBe('10,50 ₽')
+    expect(d.cell(0, 7, 3).text).toBe('525')
+    expect(d.cell(0, 2, 5).text).toBe('8,0%')
+    expect(d.cell(0, 2, 4).text).toBe('10.01.2024')
+    expect(d.cell(0, 8, 3).text).toBe('99')
+    expect(d.cell(0, 10, 3).text).toBe('нет')
+    expect(d.cell(1, 0, 0).text).toBe('1050')
+    expect(d.cell(1, 0, 1).text).toBe('1 234 567,89')
+    setFormatLocale({})
+  })
+})
+
+describe('формулы для файла', () => {
+  it('toExcelFormula: ; -> ,, верхний регистр вне строк, имена листов не трогаем', () => {
     expect(toExcelFormula('if(a1>1;"a;b";"c")')).toBe('IF(A1>1,"a;b","c")')
+    expect(toExcelFormula("sum('мой лист'!a1:b2)+Лист2!c3")).toBe("SUM('мой лист'!A1:B2)+Лист2!C3")
+    expect(toExcelFormula('xlookup(1;a:a;b:b)')).toBe('_xlfn.XLOOKUP(1,A:A,B:B)')
+  })
+})
+
+describe('цвета тем', () => {
+  it('tint и theme-индексы', () => {
+    expect(applyTint('4472C4', 0.7999816888943144)).toBe('DAE3F3')
+    expect(applyTint('000000', 0.5)).toBe('808080')
+    const theme = parseThemeColors(undefined)
+    expect(resolveColor({theme: 4}, theme)).toBe('#4472C4')
+    expect(resolveColor({argb: 'FF00B050'}, theme)).toBe('#00B050')
+    expect(resolveColor({indexed: 64}, theme)).toBeNull()
   })
 })
 
@@ -87,5 +180,13 @@ describe('csv', () => {
     expect(parseCsv('a;b\n1,5;"x;y"\n"q""w";01')).toEqual([
       ['a', 'b'], ['1.5', 'x;y'], ['q"w', '01']
     ])
+  })
+  it('экспорт CSV — показанные значения с экранированием', () => {
+    const s = sheetWith({'0:0': 'a;b', '0:1': '=1+1', '1:0': 'line\nbreak'})
+    expect(sheetToCsv(doc(s), ';')).toBe('"a;b";2\r\n"line\nbreak";')
+  })
+  it('импорт CSV не превращает "=..." в формулу', async () => {
+    const res = await parseSpreadsheetFile(new File(['=1+1;x'], 'a.csv'))
+    expect(res.sheets[0].dataState['0:0']).toBe("'=1+1")
   })
 })

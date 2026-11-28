@@ -1,36 +1,52 @@
-@import "variables";
+@use "variables" as *;
 
 .context-menu {
   position: fixed;
-  z-index: 5000;
-  min-width: 180px;
+  z-index: 3000;
+  min-width: 230px;
   padding: 4px 0;
   background: #fff;
   border: 1px solid $border-color;
   border-radius: 6px;
-  box-shadow: 0 6px 20px rgba(0, 0, 0, .18);
-  font-size: 13px;
-  color: #333;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, .18);
+  font-size: 12px;
   user-select: none;
 
   &__item {
-    padding: 7px 16px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 14px 5px 8px;
+    color: $text;
     cursor: pointer;
     white-space: nowrap;
 
     &:hover {
-      background: $primary-color;
-      color: #fff;
+      background: $accent-light;
     }
 
     &.danger {
-      color: #e03131;
+      color: $danger;
 
       &:hover {
-        background: #e03131;
-        color: #fff;
+        background: #fde8e6;
       }
     }
+  }
+
+  &__icon {
+    width: 18px;
+    font-size: 16px;
+    color: #666;
+  }
+
+  &__label {
+    flex: 1;
+  }
+
+  &__hint {
+    color: #999;
+    font-size: 11px;
   }
 
   &__divider {

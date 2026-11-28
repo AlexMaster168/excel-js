@@ -88,7 +88,7 @@ function shiftRange(a: string, b: string, axis: Axis, kind: Kind, index: number)
   return swap ? `${print(nHi)}:${print(nLo)}` : `${print(nLo)}:${print(nHi)}`
 }
 
-const REFS = /(?<![A-Za-z0-9_.$])(\$?[A-Za-z]{1,3}\$?\d+)(?::(\$?[A-Za-z]{1,3}\$?\d+))?(?![A-Za-z0-9_(])/g
+const REFS = /(?<![A-Za-z0-9_.$!])(\$?[A-Za-z]{1,3}\$?\d+)(?::(\$?[A-Za-z]{1,3}\$?\d+))?(?![A-Za-z0-9_(])/g
 
 /**
  * Переписывает ссылки сырого значения ячейки. Не-формулы возвращает как есть.

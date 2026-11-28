@@ -1,17 +1,43 @@
 import {ExcelComponent} from '@core/ExcelComponent'
-import {$} from '@core/dom'
-import {createTable} from '@/components/table/table.template'
-import {resizeHandler} from '@/components/table/table.resize'
-import {isCell, nextSelector, shouldResize} from './table.functions'
-import {TableSelection} from '@/components/table/TableSelection'
-import {showContextMenu, closeContextMenu} from '@/components/context-menu/contextMenu'
 import * as actions from '@/redux/actions'
-import {defaultStyles} from '@/constants'
-import {expandToMerges, findMerge} from '@/redux/sheetOps'
-import {promptDialog} from '@/components/dialog/promptDialog'
-import {escapeHtml} from '@core/utils'
-import {evaluateCell} from '@core/formula'
+import {ADD_SIZE, HEADER_HEIGHT, ROW_HEAD_WIDTH, sheetGeometry} from './geometry'
+import {cellCss, mergeIndex, renderGrid} from './render'
+import {SheetDisplay} from '@core/format/display'
+import {colToLetters, lettersToCol} from '@core/formula'
 import {translateFormula} from '@core/formula/refShift'
+import {expandToMerges, findMerge} from '@/redux/sheetOps'
+import {currentRegion, guessHeader} from '@/redux/rangeOps'
+import {showContextMenu, closeContextMenu} from '@/components/context-menu/contextMenu'
+import {promptDialog} from '@/components/dialog/promptDialog'
+import {openFindDialog} from '@/components/dialog/findDialog'
+import {changeDecimals, isGeneral} from '@core/format/numfmt'
+import {escapeHtml} from '@core/utils'
+import {t} from '@/i18n'
+import {assistKeydown, hideAssist, updateAssist} from '@/components/formula/assist'
+
+const BUFFER_ROWS = 12
+const BUFFER_COLS = 4
+const POINT_CHARS = '=(,;+-*/^&<>:'
+const MAX_STYLE_CELLS = 200000
+
+const rect = (r1, c1, r2, c2) => ({
+  r1: Math.min(r1, r2), c1: Math.min(c1, c2), r2: Math.max(r1, r2), c2: Math.max(c1, c2)
+})
+
+export function refText(r, c) {
+  return colToLetters(c) + (r + 1)
+}
+
+function rangeText(g) {
+  return g.r1 === g.r2 && g.c1 === g.c2
+    ? refText(g.r1, g.c1)
+    : `${refText(g.r1, g.c1)}:${refText(g.r2, g.c2)}`
+}
+
+function parseId(id) {
+  const i = id.indexOf(':')
+  return [+id.slice(0, i), +id.slice(i + 1)]
+}
 
 export class Table extends ExcelComponent {
   static className = 'excel__table'
@@ -19,451 +45,1347 @@ export class Table extends ExcelComponent {
   constructor($root, options) {
     super($root, {
       name: 'Table',
-      listeners: ['mousedown', 'keydown', 'input', 'click', 'dblclick', 'contextmenu'],
-      subscribe: ['activeSheet'],
+      listeners: ['mousedown', 'dblclick', 'contextmenu', 'click'],
+      subscribe: ['sheets', 'activeSheet'],
       ...options
     })
   }
 
-  // активный лист документа
-  activeSheet() {
-    const state = this.store.getState()
-    return state.sheets[state.activeSheet]
+  prepare() {
+    this.sel = {ar: 0, ac: 0, er: 0, ec: 0}
+    this.mode = 'ready' // ready | enter | edit
+    this.edit = null
+    this.zoom = 1
+    this.win = null
+    this.clipboard = null
+    this.cutRange = null
+    this.point = null
+    this.painter = null
+    this.sheetSel = new Map() // выделение по листам
+    this.activeInput = null
   }
 
   toHTML() {
-    return createTable(this.activeSheet())
+    return `
+      <div class="zoom-layer">
+        <div class="grid-wrap"></div>
+        <textarea class="cell-editor" data-ready="1" spellcheck="false" autocomplete="off"
+                  aria-label="${escapeHtml(t('table.editorLabel'))}"></textarea>
+        <div class="fill-preview"></div>
+        <div class="resize-guide"></div>
+      </div>
+    `
   }
 
-  // сменили лист -> перерисовываем и выделяем A1
-  storeChanged() {
-    closeContextMenu()
-    this.$root.html(createTable(this.activeSheet()))
-    this.recalc()
-    this.positionBadges()
-    const $first = this.$root.find('[data-id="0:0"]')
-    this.selection.select($first)
-    this.$emit('table:select', $first)
+  // ---------------- доступ к состоянию ----------------
+
+  get state() {
+    return this.store.getState()
   }
 
-  // удаляем document-слушатели copy/paste при размонтировании
-  destroy() {
-    document.removeEventListener('copy', this.onCopy)
-    document.removeEventListener('paste', this.onPaste)
-    super.destroy()
+  get sheet() {
+    const s = this.state
+    return s.sheets[s.activeSheet]
   }
 
-  // ставим бейджи таблиц в DOM по геометрии их левой-верхней ячейки
-  positionBadges() {
-    const root = this.$root.$el
-    root.querySelectorAll('.table-badge').forEach(badge => {
-      const cell = root.querySelector(`[data-id="${badge.dataset.anchor}"]`)
-      if (cell) {
-        badge.style.display = ''
-        badge.style.left = cell.offsetLeft + 'px'
-        badge.style.top = Math.max(0, cell.offsetTop - 1) + 'px'
-      } else {
-        badge.style.display = 'none'
-      }
-    })
+  get sheetIndex() {
+    return this.state.activeSheet
   }
 
-  prepare() {
-    this.selection = new TableSelection()
-    this.clipboard = null      // внутренний буфер (raw + стили)
-    this.lastCopiedTsv = ''    // что мы положили в системный буфер
+  refresh() {
+    const s = this.state
+    if (s.sheets !== this._sheetsRef || s.activeSheet !== this._activeRef) {
+      this._sheetsRef = s.sheets
+      this._activeRef = s.activeSheet
+      this.display = new SheetDisplay(s.sheets)
+      this.geo = sheetGeometry(this.sheet)
+      this.merges = mergeIndex(this.sheet)
+    }
   }
+
+  freeze() {
+    const f = this.sheet.freeze || {rows: 0, cols: 0}
+    return {
+      rows: Math.min(f.rows || 0, this.sheet.rowsCount),
+      cols: Math.min(f.cols || 0, this.sheet.colsCount)
+    }
+  }
+
+  get range() {
+    const {ar, ac, er, ec} = this.sel
+    return expandToMerges(this.sheet, rect(ar, ac, er, ec))
+  }
+
+  // ---------------- жизненный цикл ----------------
 
   init() {
     super.init()
-    this.selectCell(this.$root.find('[data-id="0:0"]'))
-    this.positionBadges()
+    const root = this.$root.$el
+    this.layer = root.querySelector('.zoom-layer')
+    this.gridWrap = root.querySelector('.grid-wrap')
+    this.ta = root.querySelector('.cell-editor')
+    this.fillPreview = root.querySelector('.fill-preview')
+    this.guide = root.querySelector('.resize-guide')
+    try {
+      const z = parseFloat(localStorage.getItem('excel-zoom') || '1')
+      if (z >= 0.5 && z <= 2) this.setZoom(z, false)
+    } catch {
+      // без сохранённого масштаба
+    }
 
-    // copy/paste диапазонов — вешаем на document (события не всплывают через DomListener)
+    this.onScroll = this.onScroll.bind(this)
+    root.addEventListener('scroll', this.onScroll, {passive: true})
+    this.onKeydownTa = this.onKeydownTa.bind(this)
+    this.onInputTa = this.onInputTa.bind(this)
+    this.ta.addEventListener('keydown', this.onKeydownTa)
+    this.ta.addEventListener('input', this.onInputTa)
+    const caretMoved = () => {
+      if (this.mode !== 'ready') updateAssist(this.ta)
+    }
+    this.ta.addEventListener('keyup', e => {
+      if (e.key.startsWith('Arrow') || e.key === 'Home' || e.key === 'End') caretMoved()
+    })
+    this.ta.addEventListener('click', caretMoved)
+    this.ta.addEventListener('compositionstart', () => {
+      if (this.mode === 'ready') this.beginTyping()
+    })
     this.onCopy = this.onCopy.bind(this)
+    this.onCut = this.onCut.bind(this)
     this.onPaste = this.onPaste.bind(this)
     document.addEventListener('copy', this.onCopy)
+    document.addEventListener('cut', this.onCut)
     document.addEventListener('paste', this.onPaste)
+    this.onResizeWin = () => this.render()
+    window.addEventListener('resize', this.onResizeWin)
 
-    this.$on('formula:input', value => {
-      this.selection.current
-          .attr('data-value', value)
-          .text(value)
-      this.updateTextInStore(value)
-    })
+    this.$on('formula:focus', el => this.onFormulaFocus(el))
+    this.$on('formula:input', text => this.onFormulaInput(text))
+    this.$on('formula:commit', (key, shift) => this.commit(key === 'Tab' ? 'right' : 'down', shift))
+    this.$on('formula:cancel', () => this.cancelEdit())
+    this.$on('namebox:goto', text => this.gotoRef(text))
+    this.$on('cmd', (name, arg) => this.command(name, arg))
 
-    this.$on('formula:done', () => {
-      this.recalc()
-      this.selection.current.focus()
-    })
-
-    this.$on('toolbar:applyStyle', value => {
-      this.selection.applyStyle(value)
-      this.$dispatch(actions.applyStyle({
-        value,
-        ids: this.selection.selectedIds
-      }))
-    })
-
-    this.$on('toolbar:mergeCells', () => this.toggleMerge())
-    this.$on('toolbar:insertTable', () => this.insertTable())
-    this.$on('toolbar:insertChart', type => this.insertChart(type))
-
-    // после undo/redo Table подписан только на activeSheet — перерисуем вручную
-    this.$on('history:restore', () => this.renderTable())
+    this.render()
+    this.afterSelect(false)
+    this.focus()
   }
 
-  // диспатч + ручной ре-рендер (Table подписан на activeSheet, не на sheets)
-  applyOp(action) {
-    this.$dispatch(action)
-    this.renderTable()
-  }
-
-  // прямоугольник выделения {r1,c1,r2,c2} или null, если ничего не выбрано
-  selectionRange() {
-    const ids = this.selection.selectedIds
-    if (!ids.length) {
-      return null
-    }
-    let r1 = Infinity
-    let c1 = Infinity
-    let r2 = -1
-    let c2 = -1
-    ids.forEach(id => {
-      const [r, c] = id.split(':').map(Number)
-      r1 = Math.min(r1, r)
-      c1 = Math.min(c1, c)
-      r2 = Math.max(r2, r)
-      c2 = Math.max(c2, c)
-    })
-    // выделенное объединение (или его часть) считается целиком, как в Excel
-    return expandToMerges(this.activeSheet(), {r1, c1, r2, c2})
-  }
-
-  // объединить выделенный диапазон; если выделено готовое объединение — разъединить
-  toggleMerge() {
-    const range = this.selectionRange()
-    if (!range) {
-      return
-    }
-    const sheet = this.activeSheet()
-    const existing = findMerge(sheet, range.r1, range.c1)
-    const isSame = existing && existing.r1 === range.r1 && existing.c1 === range.c1 &&
-      existing.r2 === range.r2 && existing.c2 === range.c2
-    const single = range.r1 === range.r2 && range.c1 === range.c2
-    if (isSame || (single && existing)) {
-      this.applyOp(actions.unmergeCells(existing))
-    } else if (!single) {
-      this.applyOp(actions.mergeCells(range))
-    }
-  }
-
-  async insertTable() {
-    const range = this.selectionRange()
-    if (!range) {
-      return
-    }
-    const count = this.activeSheet().tables.length + 1
-    const name = await promptDialog('Название таблицы:', `Таблица ${count}`)
-    if (name === null) {
-      return
-    }
-    this.applyOp(actions.addTable({
-      name: name.trim() || `Таблица ${count}`,
-      range
-    }))
-  }
-
-  insertChart(type) {
-    const range = this.selectionRange()
-    if (!range) {
-      return
-    }
-    this.applyOp(actions.addChart({type, title: '', range}))
-  }
-
-  selectCell($cell) {
-    this.selection.select($cell)
-    this.recalc()
-    this.$emit('table:select', $cell)
-    const styles = $cell.getStyles(Object.keys(defaultStyles))
-    this.$dispatch(actions.changeStyles(styles))
-  }
-
-  // полный ре-рендер таблицы (рост/заголовки) с сохранением выделения, без $dispatch
-  renderTable() {
+  destroy() {
+    this.$root.$el.removeEventListener('scroll', this.onScroll)
+    document.removeEventListener('copy', this.onCopy)
+    document.removeEventListener('cut', this.onCut)
+    document.removeEventListener('paste', this.onPaste)
+    window.removeEventListener('resize', this.onResizeWin)
     closeContextMenu()
-    const prevId = this.selection.current ? this.selection.current.id() : '0:0'
-    this.$root.html(createTable(this.activeSheet()))
-    this.recalc()
-    this.positionBadges()
-    const $cell = this.$root.find(`[data-id="${prevId}"]`)
-    const $target = $cell.$el ? $cell : this.$root.find('[data-id="0:0"]')
-    this.selection.select($target)
-    this.$emit('table:select', $target)
+    super.destroy()
   }
 
-  // Пересчитывает формулы активного листа (кроме ячейки в фокусе).
-  recalc() {
-    const {dataState} = this.activeSheet()
-    const ctx = {getRaw: id => dataState[id]}
-    Object.keys(dataState).forEach(id => {
-      const raw = dataState[id]
-      if (typeof raw === 'string' && raw.startsWith('=')) {
-        const $cell = this.$root.find(`[data-id="${id}"]`)
-        if ($cell.$el && document.activeElement !== $cell.$el) {
-          $cell.text(evaluateCell(id, ctx))
-        }
+  storeChanged(changes) {
+    const prevSheet = this._activeRef
+    this.refresh()
+    if ('activeSheet' in changes && changes.activeSheet !== prevSheet) {
+      // смена листа: запоминаем выделение и прокрутку, восстанавливаем для нового
+      if (this.mode !== 'ready') this.cancelEdit()
+      if (prevSheet !== undefined) {
+        this.sheetSel.set(prevSheet, {
+          sel: {...this.sel}, top: this.$root.$el.scrollTop, left: this.$root.$el.scrollLeft
+        })
+      }
+      const saved = this.sheetSel.get(this.sheetIndex)
+      this.sel = saved ? {...saved.sel} : {ar: 0, ac: 0, er: 0, ec: 0}
+      this.$root.$el.scrollTop = saved ? saved.top : 0
+      this.$root.$el.scrollLeft = saved ? saved.left : 0
+      this.cutRange = null
+    }
+    this.clampSelection()
+    this.render()
+    this.afterSelect(false)
+  }
+
+  clampSelection() {
+    const s = this.sheet
+    const clamp = (v, max) => Math.max(0, Math.min(v, max - 1))
+    this.sel = {
+      ar: clamp(this.sel.ar, s.rowsCount), ac: clamp(this.sel.ac, s.colsCount),
+      er: clamp(this.sel.er, s.rowsCount), ec: clamp(this.sel.ec, s.colsCount)
+    }
+  }
+
+  focus() {
+    if (this.ta && document.activeElement !== this.ta) {
+      this.ta.focus({preventScroll: true})
+    }
+  }
+
+  // ---------------- рендер ----------------
+
+  computeWindow(buffer) {
+    const el = this.$root.$el
+    const z = this.zoom
+    const {rows, cols} = this.geo
+    const top = Math.max(0, el.scrollTop / z - HEADER_HEIGHT)
+    const left = Math.max(0, el.scrollLeft / z - ROW_HEAD_WIDTH)
+    const h = (el.clientHeight || 800) / z
+    const w = (el.clientWidth || 1200) / z
+    let r0 = rows.indexAt(top)
+    let r1 = rows.indexAt(top + h)
+    let c0 = cols.indexAt(left)
+    let c1 = cols.indexAt(left + w)
+    if (buffer) {
+      r0 -= BUFFER_ROWS
+      r1 += BUFFER_ROWS
+      c0 -= BUFFER_COLS
+      c1 += BUFFER_COLS
+    }
+    const s = this.sheet
+    r0 = Math.max(0, r0)
+    c0 = Math.max(0, c0)
+    r1 = Math.min(s.rowsCount - 1, Math.max(r1, r0))
+    c1 = Math.min(s.colsCount - 1, Math.max(c1, c0))
+    // объединение, начинающееся выше/левее окна, должно отрисоваться целиком
+    for (const m of s.merges || []) {
+      if (m.r2 >= r0 && m.r1 <= r1 && m.c2 >= c0 && m.c1 <= c1) {
+        r0 = Math.min(r0, m.r1)
+        c0 = Math.min(c0, m.c1)
+      }
+    }
+    return {r0, r1, c0, c1}
+  }
+
+  render() {
+    if (!this.gridWrap) return
+    this.refresh()
+    const sheet = this.sheet
+    const win = this.computeWindow(true)
+    this.win = win
+    const ctx = {
+      sheet,
+      sheetIndex: this.sheetIndex,
+      display: this.display,
+      geo: this.geo,
+      win,
+      freeze: this.freeze(),
+      merges: this.merges,
+      tables: sheet.tables || [],
+      width: ROW_HEAD_WIDTH + this.geo.cols.total + ADD_SIZE,
+      height: HEADER_HEIGHT + this.geo.rows.total + ADD_SIZE
+    }
+    try {
+      this.gridWrap.innerHTML = renderGrid(ctx)
+    } catch (e) {
+      // одна битая ячейка не должна ронять весь лист
+      this.gridWrap.innerHTML = `<div class="grid-error">${escapeHtml(String(e && e.message || e))}</div>`
+    }
+    this.paintSelection()
+    this.positionEditor()
+  }
+
+  onScroll() {
+    closeContextMenu()
+    if (this._raf) return
+    this._raf = requestAnimationFrame(() => {
+      this._raf = 0
+      const need = this.computeWindow(false)
+      const w = this.win
+      if (!w || need.r0 < w.r0 || need.r1 > w.r1 || need.c0 < w.c0 || need.c1 > w.c1) {
+        this.render()
+      } else {
+        this.positionEditor()
       }
     })
   }
 
-  async resizeTable(event) {
+  setZoom(z, rerender = true) {
+    this.zoom = Math.max(0.5, Math.min(2, Math.round(z * 100) / 100))
+    this.layer.style.zoom = String(this.zoom)
     try {
-      const data = await resizeHandler(this.$root, event)
-      this.$dispatch(actions.tableResize(data))
-      if ((this.activeSheet().merges || []).length) {
-        this.renderTable() // ширина/высота объединений считается от размеров ячеек
+      localStorage.setItem('excel-zoom', String(this.zoom))
+    } catch {
+      // масштаб не запомнится
+    }
+    this.$emit('table:zoom', this.zoom)
+    if (rerender) this.render()
+  }
+
+  // ---------------- выделение ----------------
+
+  /** Делает ячейку активной (с привязкой к главной ячейке объединения). */
+  setActive(r, c) {
+    const m = findMerge(this.sheet, r, c)
+    if (m) {
+      r = m.r1
+      c = m.c1
+    }
+    this.sel = {ar: r, ac: c, er: m ? m.r2 : r, ec: m ? m.c2 : c}
+  }
+
+  extendTo(r, c) {
+    this.sel = {...this.sel, er: r, ec: c}
+  }
+
+  afterSelect(scroll = true) {
+    if (scroll) this.ensureVisible(this.sel.er, this.sel.ec)
+    this.paintSelection()
+    this.positionEditor()
+    this.emitSelection()
+  }
+
+  paintSelection() {
+    const root = this.gridWrap
+    if (!root || !this.geo) return
+    const g = this.range
+    const {ar, ac} = this.sel
+    const single = g.r1 === g.r2 && g.c1 === g.c2 || (() => {
+      const m = findMerge(this.sheet, g.r1, g.c1)
+      return m && m.r1 === g.r1 && m.c1 === g.c1 && m.r2 === g.r2 && m.c2 === g.c2
+    })()
+    const cut = this.cutRange
+    root.querySelectorAll('.cell').forEach(el => {
+      const [r, c] = parseId(el.dataset.id)
+      const m = this.merges.get(el.dataset.id)
+      const r2 = m ? m.r2 : r
+      const c2 = m ? m.c2 : c
+      const inside = r >= g.r1 && r2 <= g.r2 && c >= g.c1 && c2 <= g.c2
+      const cl = el.classList
+      cl.toggle('in-sel', inside && !single && !(r === ar && c === ac))
+      cl.toggle('active', r === ar && c === ac)
+      cl.toggle('sel-t', inside && r === g.r1)
+      cl.toggle('sel-b', inside && r2 === g.r2)
+      cl.toggle('sel-l', inside && c === g.c1)
+      cl.toggle('sel-r', inside && c2 === g.c2)
+      cl.toggle('sel-corner', inside && r2 === g.r2 && c2 === g.c2)
+      if (cut) {
+        const inCut = r >= cut.r1 && r2 <= cut.r2 && c >= cut.c1 && c2 <= cut.c2
+        cl.toggle('cut-t', inCut && r === cut.r1)
+        cl.toggle('cut-b', inCut && r2 === cut.r2)
+        cl.toggle('cut-l', inCut && c === cut.c1)
+        cl.toggle('cut-r', inCut && c2 === cut.c2)
+      } else if (cl.contains('cut-t') || cl.contains('cut-b') || cl.contains('cut-l') || cl.contains('cut-r')) {
+        cl.remove('cut-t', 'cut-b', 'cut-l', 'cut-r')
       }
-    } catch (e) {
-      // resize отменён — молча игнорируем
+    })
+    const full = (axis) => axis === 'col'
+      ? g.r1 === 0 && g.r2 >= this.sheet.rowsCount - 1
+      : g.c1 === 0 && g.c2 >= this.sheet.colsCount - 1
+    root.querySelectorAll('[data-col-header]').forEach(el => {
+      const c = +el.dataset.col
+      el.classList.toggle('hl', c >= g.c1 && c <= g.c2)
+      el.classList.toggle('hl-full', c >= g.c1 && c <= g.c2 && full('col'))
+    })
+    root.querySelectorAll('[data-row-header]').forEach(el => {
+      const r = +el.dataset.row
+      el.classList.toggle('hl', r >= g.r1 && r <= g.r2)
+      el.classList.toggle('hl-full', r >= g.r1 && r <= g.r2 && full('row'))
+    })
+  }
+
+  emitSelection() {
+    const {ar, ac} = this.sel
+    const id = `${ar}:${ac}`
+    const sheet = this.sheet
+    const g = this.range
+    const raw = sheet.dataState[id] ?? ''
+    this.$emit('table:select', {
+      ref: refText(ar, ac),
+      range: g,
+      rangeText: rangeText(g),
+      raw,
+      style: sheet.stylesState[id] || {},
+      merged: !!findMerge(sheet, ar, ac),
+      hideGrid: !!sheet.hideGrid,
+      value: this.display.cell(this.sheetIndex, ar, ac).value
+    })
+    this.$emit('table:stats', this.stats(g))
+  }
+
+  /** Сумма/среднее/количество по выделению (строка состояния). */
+  stats(g) {
+    const area = (g.r2 - g.r1 + 1) * (g.c2 - g.c1 + 1)
+    if (area < 2) return null
+    const sheet = this.sheet
+    let count = 0
+    let numCount = 0
+    let sum = 0
+    let min = Infinity
+    let max = -Infinity
+    const visit = (r, c) => {
+      const raw = sheet.dataState[`${r}:${c}`]
+      if (raw === undefined || raw === '') return
+      count++
+      const v = this.display.cell(this.sheetIndex, r, c).value
+      if (typeof v === 'number') {
+        numCount++
+        sum += v
+        if (v < min) min = v
+        if (v > max) max = v
+      }
+    }
+    if (area > 20000) {
+      for (const id of Object.keys(sheet.dataState)) {
+        const [r, c] = parseId(id)
+        if (r >= g.r1 && r <= g.r2 && c >= g.c1 && c <= g.c2) visit(r, c)
+      }
+    } else {
+      for (let r = g.r1; r <= g.r2; r++) for (let c = g.c1; c <= g.c2; c++) visit(r, c)
+    }
+    const fmt = sheet.stylesState[`${this.sel.ar}:${this.sel.ac}`]?.numFmt
+    return {count, numCount, sum, avg: numCount ? sum / numCount : 0, min, max, fmt}
+  }
+
+  ensureVisible(r, c) {
+    const el = this.$root.$el
+    const z = this.zoom
+    const {rows, cols} = this.geo
+    const f = this.freeze()
+    const viewH = el.clientHeight / z
+    const viewW = el.clientWidth / z
+    let changed = false
+    if (r >= f.rows) {
+      const y = rows.offset(r) - rows.offset(f.rows)
+      const bottom = HEADER_HEIGHT + rows.offset(r) + rows.size(r) - viewH + 16
+      const st = el.scrollTop / z
+      if (y < st) {
+        el.scrollTop = y * z
+        changed = true
+      } else if (bottom > st) {
+        el.scrollTop = bottom * z
+        changed = true
+      }
+    }
+    if (c >= f.cols) {
+      const x = cols.offset(c) - cols.offset(f.cols)
+      const right = ROW_HEAD_WIDTH + cols.offset(c) + cols.size(c) - viewW + 16
+      const sl = el.scrollLeft / z
+      if (x < sl) {
+        el.scrollLeft = x * z
+        changed = true
+      } else if (right > sl) {
+        el.scrollLeft = Math.min(x, right) * z
+        changed = true
+      }
+    }
+    if (changed) {
+      const need = this.computeWindow(false)
+      const w = this.win
+      if (!w || need.r0 < w.r0 || need.r1 > w.r1 || need.c0 < w.c0 || need.c1 > w.c1) this.render()
     }
   }
 
-  onClick(event) {
-    const action = event.target.dataset.action
-    if (action === 'add-row' || action === 'add-col') {
-      this.applyOp(actions.tableGrow({
-        axis: action === 'add-row' ? 'row' : 'col',
-        count: 1
-      }))
-    } else if (action === 'remove-chart') {
-      this.applyOp(actions.removeChart(event.target.dataset.chart))
+  cellAt(clientX, clientY) {
+    const el = document.elementFromPoint(clientX, clientY)
+    const cell = el && el.closest && el.closest('.cell')
+    if (!cell || !this.gridWrap.contains(cell)) return null
+    return parseId(cell.dataset.id)
+  }
+
+  /** Ячейка под курсором с учётом выхода за край (для протяжки с автопрокруткой). */
+  cellAtClamped(e) {
+    const hit = this.cellAt(e.clientX, e.clientY)
+    if (hit) return hit
+    const box = this.$root.$el.getBoundingClientRect()
+    const z = this.zoom
+    const x = (Math.min(Math.max(e.clientX, box.left + 1), box.right - 1) - box.left + this.$root.$el.scrollLeft) / z - ROW_HEAD_WIDTH
+    const y = (Math.min(Math.max(e.clientY, box.top + 1), box.bottom - 1) - box.top + this.$root.$el.scrollTop) / z - HEADER_HEIGHT
+    return [this.geo.rows.indexAt(Math.max(0, y)), this.geo.cols.indexAt(Math.max(0, x))]
+  }
+
+  /** Автопрокрутка, пока курсор у края или за ним. */
+  startAutoScroll(getEvent, onTick) {
+    const el = this.$root.$el
+    const timer = setInterval(() => {
+      const e = getEvent()
+      if (!e) return
+      const b = el.getBoundingClientRect()
+      let dx = 0
+      let dy = 0
+      if (e.clientY > b.bottom - 20) dy = 20
+      else if (e.clientY < b.top + HEADER_HEIGHT * this.zoom + 4) dy = -20
+      if (e.clientX > b.right - 20) dx = 20
+      else if (e.clientX < b.left + ROW_HEAD_WIDTH * this.zoom + 4) dx = -20
+      if (dx || dy) {
+        el.scrollTop += dy
+        el.scrollLeft += dx
+        onTick(e)
+      }
+    }, 50)
+    return () => clearInterval(timer)
+  }
+
+  // ---------------- редактор ----------------
+
+  positionEditor() {
+    if (!this.ta || !this.geo) return
+    const pos = this.mode === 'ready' ? {r: this.sel.ar, c: this.sel.ac} : this.edit
+    if (!pos) return
+    const {r, c} = pos
+    const el = this.$root.$el
+    const z = this.zoom
+    const f = this.freeze()
+    const m = findMerge(this.sheet, r, c)
+    let x = ROW_HEAD_WIDTH + this.geo.cols.offset(c)
+    let y = HEADER_HEIGHT + this.geo.rows.offset(r)
+    if (c < f.cols) x += el.scrollLeft / z
+    if (r < f.rows) y += el.scrollTop / z
+    const w = m ? this.geo.cols.span(m.c1, m.c2) : this.geo.cols.size(c)
+    const h = m ? this.geo.rows.span(m.r1, m.r2) : this.geo.rows.size(r)
+    const s = this.ta.style
+    s.left = x + 'px'
+    s.top = y + 'px'
+    s.minWidth = w + 'px'
+    s.minHeight = h + 'px'
+    if (this.mode === 'ready') {
+      s.width = w + 'px'
+      s.height = h + 'px'
+    } else {
+      this.autosizeEditor(w, h)
     }
   }
 
-  // правый клик по заголовку/ячейке -> меню вставки/удаления строк и столбцов
-  onContextmenu(event) {
-    const colH = event.target.closest('[data-col-header]')
-    const rowH = event.target.closest('[data-row-header]')
-    const cell = event.target.closest('[data-type="cell"]')
-    let items = null
-    if (colH) {
-      items = this.colMenu(+colH.dataset.col)
-    } else if (rowH) {
-      items = this.rowMenu(+rowH.dataset.row)
-    } else if (cell) {
-      const [row, col] = cell.dataset.id.split(':').map(Number)
-      items = [...this.rowMenu(row), {divider: true}, ...this.colMenu(col)]
-      const range = this.selectionRange()
-      const merged = findMerge(this.activeSheet(), row, col)
-      if (merged) {
-        items = [{label: 'Разъединить ячейки', onClick: () => this.applyOp(actions.unmergeCells(merged))},
-          {divider: true}, ...items]
-      } else if (range && (range.r1 !== range.r2 || range.c1 !== range.c2)) {
-        items = [{label: 'Объединить ячейки', onClick: () => this.applyOp(actions.mergeCells(range))},
-          {divider: true}, ...items]
-      }
-      const objects = this.objectsAt(row, col)
-      if (objects.length) {
-        items = [...objects, {divider: true}, ...items]
+  autosizeEditor(w, h) {
+    const ta = this.ta
+    const maxW = Math.max(w, (this.$root.$el.clientWidth / this.zoom) - 60)
+    ta.style.width = w + 'px'
+    ta.style.width = Math.min(maxW, Math.max(w, ta.scrollWidth + 6)) + 'px'
+    ta.style.height = h + 'px'
+    ta.style.height = Math.max(h, ta.scrollHeight) + 'px'
+  }
+
+  editorStyle(r, c) {
+    const st = this.sheet.stylesState[`${r}:${c}`] || {}
+    // тот же шрифт и выравнивание, что у ячейки, но без рамок и выравнивания по типу
+    return cellCss({...st, border: undefined, verticalAlign: undefined}, {align: st.textAlign || 'left'})
+  }
+
+  /** Перейти в режим ввода/правки. */
+  startEdit(mode, text, {focus = true, caretEnd = true} = {}) {
+    const {ar, ac} = this.sel
+    const raw = this.sheet.dataState[`${ar}:${ac}`] ?? ''
+    this.mode = mode
+    this.edit = {r: ar, c: ac, original: raw}
+    this.point = null
+    const ta = this.ta
+    ta.dataset.ready = ''
+    ta.style.cssText += ';' + this.editorStyle(ar, ac)
+    ta.classList.add('open')
+    if (text !== undefined) ta.value = text
+    this.positionEditor()
+    if (focus) {
+      ta.focus({preventScroll: true})
+      if (caretEnd) ta.setSelectionRange(ta.value.length, ta.value.length)
+      this.activeInput = ta
+    }
+    this.$emit('editor:input', ta.value)
+    this.$root.$el.classList.add('editing')
+  }
+
+  /** Первый напечатанный символ в режиме Готово — ввод с заменой содержимого. */
+  beginTyping() {
+    const text = this.ta.value
+    this.startEdit('enter', text)
+  }
+
+  closeEditor() {
+    this.mode = 'ready'
+    this.edit = null
+    this.point = null
+    this.activeInput = null
+    const ta = this.ta
+    ta.value = ''
+    ta.dataset.ready = '1'
+    ta.classList.remove('open')
+    ta.removeAttribute('style')
+    this.$root.$el.classList.remove('editing')
+    hideAssist()
+    this.positionEditor()
+  }
+
+  cancelEdit() {
+    if (this.mode === 'ready') return
+    this.closeEditor()
+    this.emitSelection()
+    this.focus()
+  }
+
+  /** Завершить ввод и сдвинуть выделение (down/up/right/left/none). */
+  commit(dir = 'down', reverse = false, fillSelection = false) {
+    if (this.mode !== 'ready' && this.edit) {
+      const value = this.ta.value
+      const {r, c, original} = this.edit
+      this.closeEditor()
+      if (fillSelection) {
+        this.fillSelectionWith(value, r, c)
+      } else if (value !== original) {
+        const id = `${r}:${c}`
+        const st = this.sheet.stylesState[id]
+        const numFmt = value.startsWith('=') && isGeneral(st?.numFmt)
+          ? this.display.formatForFormula(value, this.sheetIndex)
+          : undefined
+        this.$dispatch(actions.changeText({id, value, numFmt}))
       }
     }
-    if (items) {
-      event.preventDefault()
-      showContextMenu(event.clientX, event.clientY, items)
+    if (dir !== 'none' && !fillSelection) {
+      const dirs = {down: [1, 0], up: [-1, 0], right: [0, 1], left: [0, -1]}
+      const [dr, dc] = dirs[dir] || [0, 0]
+      this.moveInSelection(reverse ? -dr : dr, reverse ? -dc : dc)
+    }
+    this.focus()
+  }
+
+  fillSelectionWith(value, r0, c0) {
+    const g = this.range
+    const cells = {}
+    for (let r = g.r1; r <= g.r2; r++) {
+      for (let c = g.c1; c <= g.c2; c++) {
+        cells[`${r}:${c}`] = value === '' ? null : translateFormula(value, r - r0, c - c0)
+      }
+    }
+    this.$dispatch(actions.setCells({cells}))
+  }
+
+  onFormulaFocus(el) {
+    if (this.mode === 'ready') {
+      const raw = this.sheet.dataState[`${this.sel.ar}:${this.sel.ac}`] ?? ''
+      this.startEdit('edit', raw, {focus: false})
+    }
+    this.activeInput = el
+  }
+
+  onFormulaInput(text) {
+    if (this.mode === 'ready') {
+      this.startEdit('edit', text, {focus: false})
+    }
+    this.ta.value = text
+    this.point = null
+    const {r, c} = this.edit
+    const m = findMerge(this.sheet, r, c)
+    this.autosizeEditor(
+        m ? this.geo.cols.span(m.c1, m.c2) : this.geo.cols.size(c),
+        m ? this.geo.rows.span(m.r1, m.r2) : this.geo.rows.size(r))
+  }
+
+  onInputTa() {
+    if (this.mode === 'ready') {
+      if (this.ta.value !== '') this.beginTyping()
+      return
+    }
+    this.point = null
+    this.positionEditor()
+    this.$emit('editor:input', this.ta.value)
+    updateAssist(this.ta)
+  }
+
+  // ---------------- point mode: клик по ячейке вставляет ссылку в формулу ----------------
+
+  canPoint() {
+    const input = this.activeInput
+    if (this.mode === 'ready' || !input) return false
+    const v = input.value
+    if (!v.startsWith('=')) return false
+    const pos = input.selectionStart
+    if (this.point && pos === this.point.end) return true
+    const before = v.slice(0, pos).replace(/\s+$/, '')
+    return before.length > 0 && POINT_CHARS.includes(before[before.length - 1])
+  }
+
+  insertRef(text) {
+    const input = this.activeInput
+    const v = input.value
+    let start
+    let end
+    if (this.point && input.selectionStart === this.point.end) {
+      start = this.point.start
+      end = this.point.end
+    } else {
+      start = input.selectionStart
+      end = input.selectionEnd
+    }
+    input.value = v.slice(0, start) + text + v.slice(end)
+    const caret = start + text.length
+    input.setSelectionRange(caret, caret)
+    this.point = {start, end: caret}
+    if (input === this.ta) {
+      this.positionEditor()
+      this.$emit('editor:input', input.value)
+    } else {
+      this.ta.value = input.value
+      this.$emit('editor:input', input.value)
     }
   }
 
-  // пункты удаления таблиц-объектов, накрывающих ячейку (row, col)
-  objectsAt(row, col) {
-    const sheet = this.activeSheet()
-    const inRange = r => row >= r.r1 && row <= r.r2 && col >= r.c1 && col <= r.c2
-    return (sheet.tables || [])
-        .filter(t => inRange(t.range))
-        .map(t => ({
-          label: `Удалить таблицу «${escapeHtml(t.name)}»`,
-          danger: true,
-          onClick: () => this.applyOp(actions.removeTable(t.id))
-        }))
+  startPointDrag(r, c, e) {
+    e.preventDefault()
+    const anchor = [r, c]
+    this.insertRef(refText(r, c))
+    let last = e
+    const update = ev => {
+      const hit = this.cellAtClamped(ev)
+      if (!hit) return
+      const g = rect(anchor[0], anchor[1], hit[0], hit[1])
+      this.insertRef(rangeText(g))
+    }
+    const onMove = ev => {
+      last = ev
+      update(ev)
+    }
+    const stop = this.startAutoScroll(() => last, update)
+    const onUp = () => {
+      stop()
+      document.removeEventListener('mousemove', onMove)
+      document.removeEventListener('mouseup', onUp)
+      this.activeInput && this.activeInput.focus()
+    }
+    document.addEventListener('mousemove', onMove)
+    document.addEventListener('mouseup', onUp)
   }
 
-  rowMenu(row) {
-    return [
-      {
-        label: 'Вставить строку выше',
-        onClick: () => this.applyOp(actions.tableInsert({axis: 'row', index: row}))
-      },
-      {
-        label: 'Вставить строку ниже',
-        onClick: () => this.applyOp(actions.tableInsert({axis: 'row', index: row + 1}))
-      },
-      {
-        label: 'Удалить строку',
-        danger: true,
-        onClick: () => this.applyOp(actions.tableDelete({axis: 'row', index: row}))
+  /** F4: A1 -> $A$1 -> A$1 -> $A1 -> A1 у ссылки под курсором. */
+  toggleAbsolute() {
+    const input = this.activeInput || this.ta
+    const v = input.value
+    const pos = input.selectionStart
+    const re = /\$?[A-Za-z]{1,3}\$?\d+/g
+    let m
+    while ((m = re.exec(v))) {
+      if (pos >= m.index && pos <= m.index + m[0].length) {
+        const ref = m[0]
+        const p = /^(\$?)([A-Za-z]+)(\$?)(\d+)$/.exec(ref)
+        const state = (p[1] ? 2 : 0) + (p[3] ? 1 : 0)
+        const next = {0: [1, 1], 3: [0, 1], 1: [1, 0], 2: [0, 0]}[state]
+        const out = (next[0] ? '$' : '') + p[2] + (next[1] ? '$' : '') + p[4]
+        input.value = v.slice(0, m.index) + out + v.slice(m.index + ref.length)
+        const caret = m.index + out.length
+        input.setSelectionRange(caret, caret)
+        this.$emit('editor:input', input.value)
+        return
       }
-    ]
-  }
-
-  colMenu(col) {
-    return [
-      {
-        label: 'Вставить столбец слева',
-        onClick: () => this.applyOp(actions.tableInsert({axis: 'col', index: col}))
-      },
-      {
-        label: 'Вставить столбец справа',
-        onClick: () => this.applyOp(actions.tableInsert({axis: 'col', index: col + 1}))
-      },
-      {
-        label: 'Удалить столбец',
-        danger: true,
-        onClick: () => this.applyOp(actions.tableDelete({axis: 'col', index: col}))
-      }
-    ]
-  }
-
-  // двойной клик по заголовку столбца/строки -> переименование
-  onDblclick(event) {
-    const colH = event.target.closest('[data-col-header]')
-    const rowH = event.target.closest('[data-row-header]')
-    if (colH) {
-      this.editHeader(colH, 'col')
-    } else if (rowH) {
-      this.editHeader(rowH, 'row')
     }
   }
 
-  editHeader(el, axis) {
-    const index = axis === 'col' ? +el.dataset.col : +el.dataset.row
-    el.setAttribute('contenteditable', 'true')
-    el.focus()
-    const range = document.createRange()
-    range.selectNodeContents(el)
-    const sel = window.getSelection()
-    sel.removeAllRanges()
-    sel.addRange(range)
+  // ---------------- навигация ----------------
 
-    const onKey = e => {
-      if (e.key === 'Enter') {
+  move(dr, dc, extend) {
+    const s = this.sheet
+    if (extend) {
+      const er = Math.max(0, Math.min(s.rowsCount - 1, this.sel.er + dr))
+      const ec = Math.max(0, Math.min(s.colsCount - 1, this.sel.ec + dc))
+      this.extendTo(er, ec)
+    } else {
+      let {ar: r, ac: c} = this.sel
+      const m = findMerge(s, r, c)
+      if (m) {
+        if (dr > 0) r = m.r2
+        if (dc > 0) c = m.c2
+      }
+      r = Math.max(0, Math.min(s.rowsCount - 1, r + dr))
+      c = Math.max(0, Math.min(s.colsCount - 1, c + dc))
+      this.setActive(r, c)
+    }
+    this.afterSelect()
+  }
+
+  /** Enter/Tab внутри многоячеечного выделения ходят по нему, как в Excel. */
+  moveInSelection(dr, dc) {
+    const g = this.range
+    const multi = g.r1 !== g.r2 || g.c1 !== g.c2
+    const m = findMerge(this.sheet, g.r1, g.c1)
+    const isMerge = m && m.r1 === g.r1 && m.c1 === g.c1 && m.r2 === g.r2 && m.c2 === g.c2
+    if (!multi || isMerge) {
+      this.move(dr, dc, false)
+      return
+    }
+    let {ar: r, ac: c} = this.sel
+    if (dr) {
+      r += dr
+      if (r > g.r2) { r = g.r1; c = c + 1 > g.c2 ? g.c1 : c + 1 }
+      if (r < g.r1) { r = g.r2; c = c - 1 < g.c1 ? g.c2 : c - 1 }
+    } else {
+      c += dc
+      if (c > g.c2) { c = g.c1; r = r + 1 > g.r2 ? g.r1 : r + 1 }
+      if (c < g.c1) { c = g.c2; r = r - 1 < g.r1 ? g.r2 : r - 1 }
+    }
+    this.sel = {...this.sel, ar: r, ac: c}
+    this.afterSelect()
+  }
+
+  /** Ctrl+стрелка: к краю блока данных. */
+  jump(dr, dc, extend) {
+    const s = this.sheet
+    const has = (r, c) => !!s.dataState[`${r}:${c}`]
+    let r = extend ? this.sel.er : this.sel.ar
+    let c = extend ? this.sel.ec : this.sel.ac
+    const maxR = s.rowsCount - 1
+    const maxC = s.colsCount - 1
+    const inside = (rr, cc) => rr >= 0 && cc >= 0 && rr <= maxR && cc <= maxC
+    const startFilled = has(r, c)
+    const nextFilled = inside(r + dr, c + dc) && has(r + dr, c + dc)
+    if (startFilled && nextFilled) {
+      while (inside(r + dr, c + dc) && has(r + dr, c + dc)) { r += dr; c += dc }
+    } else {
+      r += dr
+      c += dc
+      while (inside(r, c) && !has(r, c) && inside(r + dr, c + dc)) { r += dr; c += dc }
+    }
+    r = Math.max(0, Math.min(maxR, r))
+    c = Math.max(0, Math.min(maxC, c))
+    if (extend) this.extendTo(r, c)
+    else this.setActive(r, c)
+    this.afterSelect()
+  }
+
+  lastUsedCell() {
+    let r = 0
+    let c = 0
+    for (const id of Object.keys(this.sheet.dataState)) {
+      const [rr, cc] = parseId(id)
+      if (rr > r) r = rr
+      if (cc > c) c = cc
+    }
+    return [r, c]
+  }
+
+  selectAll() {
+    const s = this.sheet
+    // первый Ctrl+A — текущая область, второй — весь лист (как в Excel)
+    const {ar, ac} = this.sel
+    const reg = currentRegion(s, ar, ac)
+    const g = this.range
+    const isReg = g.r1 === reg.r1 && g.c1 === reg.c1 && g.r2 === reg.r2 && g.c2 === reg.c2
+    const hasData = !!s.dataState[`${ar}:${ac}`]
+    if (hasData && !isReg && (reg.r1 !== reg.r2 || reg.c1 !== reg.c2)) {
+      this.sel = {ar: reg.r1, ac: reg.c1, er: reg.r2, ec: reg.c2}
+    } else {
+      this.sel = {ar: 0, ac: 0, er: s.rowsCount - 1, ec: s.colsCount - 1}
+    }
+    this.afterSelect(false)
+  }
+
+  gotoRef(text) {
+    const v = String(text || '').trim()
+    let m = /^(?:(.+)!)?\$?([A-Za-z]{1,3})\$?(\d+)(?::\$?([A-Za-z]{1,3})\$?(\d+))?$/.exec(v)
+    if (!m) {
+      this.emitSelection()
+      this.focus()
+      return
+    }
+    if (m[1]) {
+      const name = m[1].replace(/^'|'$/g, '').toLowerCase()
+      const idx = this.state.sheets.findIndex(s => s.name.toLowerCase() === name)
+      if (idx >= 0 && idx !== this.sheetIndex) {
+        this.$dispatch(actions.setActiveSheet(idx))
+      }
+    }
+    const r1 = +m[3] - 1
+    const c1 = lettersToCol(m[2])
+    const r2 = m[5] ? +m[5] - 1 : r1
+    const c2 = m[4] ? lettersToCol(m[4]) : c1
+    const s = this.sheet
+    if (Math.max(r1, r2) >= s.rowsCount || Math.max(c1, c2) >= s.colsCount) {
+      this.$dispatch(actions.tableGrow({axis: 'row', count: Math.max(0, Math.max(r1, r2) + 1 - s.rowsCount)}))
+      if (Math.max(c1, c2) >= this.sheet.colsCount) {
+        this.$dispatch(actions.tableGrow({axis: 'col', count: Math.max(c1, c2) + 1 - this.sheet.colsCount}))
+      }
+    }
+    this.sel = {ar: r1, ac: c1, er: r2, ec: c2}
+    this.ensureVisible(r1, c1)
+    this.afterSelect(false)
+    this.focus()
+  }
+
+  // ---------------- клавиатура ----------------
+
+  onKeydownTa(e) {
+    if (this.mode !== 'ready') {
+      this.editKeydown(e)
+      return
+    }
+    const ctrl = e.ctrlKey || e.metaKey
+    const k = e.key
+    const arrows = {ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1]}
+    if (arrows[k]) {
+      e.preventDefault()
+      const [dr, dc] = arrows[k]
+      if (ctrl) this.jump(dr, dc, e.shiftKey)
+      else this.move(dr, dc, e.shiftKey)
+      return
+    }
+    if (ctrl && !e.altKey) {
+      const key = k.toLowerCase()
+      const code = e.code
+      const map = {
+        KeyB: () => this.toggleStyle('fontWeight', 'bold'),
+        KeyI: () => this.toggleStyle('fontStyle', 'italic'),
+        KeyU: () => this.toggleDecoration('underline'),
+        Digit5: () => this.toggleDecoration('line-through'),
+        KeyA: () => this.selectAll(),
+        KeyD: () => this.fillDirection('down'),
+        KeyR: () => this.fillDirection('right'),
+        KeyF: () => this.openFind(false),
+        KeyH: () => this.openFind(true),
+        Semicolon: () => this.insertNow(e.shiftKey),
+        Space: () => this.selectWhole('col')
+      }
+      const fn = map[code] || (key === ';' ? map.Semicolon : null)
+      if (fn) {
         e.preventDefault()
-        el.blur()
-      } else if (e.key === 'Escape') {
-        e.preventDefault()
-        el.removeEventListener('blur', finish)
-        this.renderTable()
+        fn()
+        return
       }
+      if (k === 'Home') {
+        e.preventDefault()
+        this.setActive(0, 0)
+        this.afterSelect()
+        return
+      }
+      if (k === 'End') {
+        e.preventDefault()
+        const [r, c] = this.lastUsedCell()
+        this.setActive(r, c)
+        this.afterSelect()
+        return
+      }
+      return
     }
-    const finish = () => {
-      el.removeEventListener('blur', finish)
-      el.removeEventListener('keydown', onKey)
-      const title = el.textContent.trim()
-      const make = axis === 'col' ? actions.setColTitle : actions.setRowTitle
-      this.$dispatch(make({index, title}))
-      this.renderTable()
+    switch (k) {
+      case 'Enter':
+        e.preventDefault()
+        this.moveInSelection(e.shiftKey ? -1 : 1, 0)
+        break
+      case 'Tab':
+        e.preventDefault()
+        this.moveInSelection(0, e.shiftKey ? -1 : 1)
+        break
+      case 'F2':
+        e.preventDefault()
+        this.startEdit('edit', this.sheet.dataState[`${this.sel.ar}:${this.sel.ac}`] ?? '')
+        break
+      case 'Delete':
+        e.preventDefault()
+        this.command('clear', 'contents')
+        break
+      case 'Backspace':
+        e.preventDefault()
+        this.startEdit('enter', '')
+        break
+      case 'Escape':
+        if (this.cutRange) {
+          this.cutRange = null
+          this.paintSelection()
+        }
+        break
+      case 'Home':
+        e.preventDefault()
+        this.setActive(this.sel.ar, 0)
+        this.afterSelect()
+        break
+      case 'PageDown':
+      case 'PageUp': {
+        e.preventDefault()
+        const rows = Math.max(1, Math.floor(this.$root.$el.clientHeight / this.zoom / this.geo.rows.def) - 2)
+        this.move(k === 'PageDown' ? rows : -rows, 0, e.shiftKey)
+        break
+      }
+      case ' ':
+        if (e.shiftKey) {
+          e.preventDefault()
+          this.selectWhole('row')
+        }
+        break
+      case '=':
+        if (e.altKey) {
+          e.preventDefault()
+          this.command('autosum', 'SUM')
+        }
+        break
+      default:
+        break
     }
-    el.addEventListener('blur', finish)
-    el.addEventListener('keydown', onKey)
   }
+
+  editKeydown(e) {
+    if (assistKeydown(e)) return
+    const k = e.key
+    const ctrl = e.ctrlKey || e.metaKey
+    if (k === 'Enter') {
+      if (e.altKey) {
+        e.preventDefault()
+        const ta = this.ta
+        const pos = ta.selectionStart
+        ta.value = ta.value.slice(0, pos) + '\n' + ta.value.slice(ta.selectionEnd)
+        ta.setSelectionRange(pos + 1, pos + 1)
+        this.onInputTa()
+        return
+      }
+      e.preventDefault()
+      this.commit('down', e.shiftKey, ctrl)
+      return
+    }
+    if (k === 'Tab') {
+      e.preventDefault()
+      this.commit('right', e.shiftKey)
+      return
+    }
+    if (k === 'Escape') {
+      e.preventDefault()
+      this.cancelEdit()
+      return
+    }
+    if (k === 'F2') {
+      e.preventDefault()
+      this.mode = this.mode === 'enter' ? 'edit' : 'enter'
+      return
+    }
+    if (k === 'F4') {
+      e.preventDefault()
+      this.toggleAbsolute()
+      return
+    }
+    const arrows = {ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right'}
+    if (arrows[k] && this.mode === 'enter' && !e.shiftKey) {
+      e.preventDefault()
+      this.commit(arrows[k])
+    }
+  }
+
+  // ---------------- мышь ----------------
 
   onMousedown(event) {
-    if (event.button !== 0) {
-      return // правый клик обрабатывает onContextmenu
-    }
-    // перетаскивание карточки графика за заголовок
-    const head = event.target.closest('[data-chart-head]')
-    if (head && !event.target.closest('.chart-card__close')) {
+    if (event.button !== 0) return
+    const target = event.target
+    closeContextMenu()
+    const head = target.closest('[data-chart-head]')
+    if (head && !target.closest('.chart-card__close')) {
       this.startChartDrag(head.closest('.chart-card'), event)
       return
     }
-    // перетаскивание таблицы-объекта за бейдж
-    const badge = event.target.closest('[data-table-move]')
+    const badge = target.closest('[data-table-move]')
     if (badge) {
       this.startTableDrag(badge.dataset.tableMove, event)
       return
     }
-    if (shouldResize(event)) {
-      this.resizeTable(event)
+    if (target === this.ta) {
+      return // клик внутри редактора — родное поведение каретки
+    }
+    if (target.dataset.resize) {
+      event.preventDefault()
+      this.startResize(target.dataset.resize, +(target.dataset.col ?? target.dataset.row), event)
       return
     }
-    // выделение целого столбца/строки протягиванием по заголовкам
-    const colH = event.target.closest('[data-col-header]')
-    if (colH) {
-      this.startHeaderDrag('col', +colH.dataset.col, event)
+    if (target.closest('[data-action]')) return
+    const colH = target.closest('[data-col-header]')
+    const rowH = target.closest('[data-row-header]')
+    if (colH || rowH) {
+      event.preventDefault()
+      if (this.mode !== 'ready') {
+        if (this.canPoint()) return
+        this.commit('none')
+      }
+      this.startHeaderDrag(colH ? 'col' : 'row', +(colH ? colH.dataset.col : rowH.dataset.row), event)
       return
     }
-    const rowH = event.target.closest('[data-row-header]')
-    if (rowH) {
-      this.startHeaderDrag('row', +rowH.dataset.row, event)
-      return
+    const cell = target.closest('.cell')
+    if (!cell) return
+    event.preventDefault()
+    const [r, c] = parseId(cell.dataset.id)
+    if (this.mode !== 'ready') {
+      if (this.canPoint()) {
+        this.startPointDrag(r, c, event)
+        return
+      }
+      this.commit('none')
     }
-    if (!isCell(event)) {
-      return
+    // маркер заполнения — правый нижний угол выделения
+    if (cell.classList.contains('sel-corner')) {
+      const b = cell.getBoundingClientRect()
+      if (event.clientX > b.right - 8 && event.clientY > b.bottom - 8) {
+        this.startFillDrag(event)
+        return
+      }
     }
-    const $target = $(event.target)
     if (event.shiftKey) {
-      this.selectTo($target)
+      this.extendTo(r, c)
+      this.afterSelect(false)
     } else {
-      this.selectCell($target)
-      this.startDragSelect($target)
+      this.setActive(r, c)
+      this.afterSelect(false)
+    }
+    this.focus()
+    this.startDragSelect(event)
+  }
+
+  startDragSelect(e) {
+    let last = e
+    const update = ev => {
+      const hit = this.cellAtClamped(ev)
+      if (!hit) return
+      if (hit[0] !== this.sel.er || hit[1] !== this.sel.ec) {
+        this.extendTo(hit[0], hit[1])
+        this.paintSelection()
+        this.emitSelection()
+      }
+    }
+    const onMove = ev => {
+      last = ev
+      update(ev)
+    }
+    const stop = this.startAutoScroll(() => last, update)
+    const onUp = () => {
+      stop()
+      document.removeEventListener('mousemove', onMove)
+      document.removeEventListener('mouseup', onUp)
+      if (this.painter) this.applyPainter()
+      this.focus()
+    }
+    document.addEventListener('mousemove', onMove)
+    document.addEventListener('mouseup', onUp)
+  }
+
+  selectWhole(axis) {
+    const s = this.sheet
+    const g = this.range
+    if (axis === 'col') this.sel = {ar: 0, ac: g.c1, er: s.rowsCount - 1, ec: g.c2}
+    else this.sel = {ar: g.r1, ac: 0, er: g.r2, ec: s.colsCount - 1}
+    this.afterSelect(false)
+  }
+
+  startHeaderDrag(axis, index, e) {
+    const s = this.sheet
+    const apply = (from, to) => {
+      if (axis === 'col') this.sel = {ar: 0, ac: from, er: s.rowsCount - 1, ec: to}
+      else this.sel = {ar: from, ac: 0, er: to, ec: s.colsCount - 1}
+      this.paintSelection()
+      this.emitSelection()
+    }
+    const anchor = e.shiftKey ? (axis === 'col' ? this.sel.ac : this.sel.ar) : index
+    apply(anchor, index)
+    this.positionEditor()
+    this.focus()
+    let last = e
+    const update = ev => {
+      const hit = this.cellAtClamped(ev)
+      if (hit) apply(anchor, axis === 'col' ? hit[1] : hit[0])
+    }
+    const onMove = ev => {
+      last = ev
+      const el = document.elementFromPoint(ev.clientX, ev.clientY)
+      const h = el && el.closest && el.closest(axis === 'col' ? '[data-col-header]' : '[data-row-header]')
+      if (h) apply(anchor, +(axis === 'col' ? h.dataset.col : h.dataset.row))
+      else update(ev)
+    }
+    const stop = this.startAutoScroll(() => last, update)
+    const onUp = () => {
+      stop()
+      document.removeEventListener('mousemove', onMove)
+      document.removeEventListener('mouseup', onUp)
+    }
+    document.addEventListener('mousemove', onMove)
+    document.addEventListener('mouseup', onUp)
+  }
+
+  startResize(type, index, e) {
+    const z = this.zoom
+    const axis = type === 'col' ? this.geo.cols : this.geo.rows
+    const start = type === 'col' ? e.clientX : e.clientY
+    const base = axis.size(index)
+    const origin = (type === 'col' ? ROW_HEAD_WIDTH + this.geo.cols.offset(index) : HEADER_HEIGHT + this.geo.rows.offset(index))
+    const guide = this.guide
+    guide.className = 'resize-guide ' + type
+    const el = this.$root.$el
+    let size = base
+    const place = () => {
+      if (type === 'col') {
+        guide.style.left = (origin + size) + 'px'
+        guide.style.top = el.scrollTop / z + 'px'
+        guide.style.height = el.clientHeight / z + 'px'
+        guide.style.width = ''
+      } else {
+        guide.style.top = (origin + size) + 'px'
+        guide.style.left = el.scrollLeft / z + 'px'
+        guide.style.width = el.clientWidth / z + 'px'
+        guide.style.height = ''
+      }
+    }
+    place()
+    guide.style.display = 'block'
+    const onMove = ev => {
+      const pos = type === 'col' ? ev.clientX : ev.clientY
+      size = Math.max(type === 'col' ? 8 : 10, Math.round(base + (pos - start) / z))
+      place()
+    }
+    const onUp = () => {
+      document.removeEventListener('mousemove', onMove)
+      document.removeEventListener('mouseup', onUp)
+      guide.style.display = 'none'
+      if (size === base) return
+      // если изменяемая линия входит в выделенные целиком — меняем все сразу (как Excel)
+      const g = this.range
+      const full = type === 'col'
+        ? g.r1 === 0 && g.r2 >= this.sheet.rowsCount - 1 && index >= g.c1 && index <= g.c2
+        : g.c1 === 0 && g.c2 >= this.sheet.colsCount - 1 && index >= g.r1 && index <= g.r2
+      const from = full ? (type === 'col' ? g.c1 : g.r1) : index
+      const to = full ? (type === 'col' ? g.c2 : g.r2) : index
+      for (let i = from; i <= to; i++) {
+        this.$dispatch(actions.tableResize({type, id: String(i), value: size}))
+      }
+    }
+    document.addEventListener('mousemove', onMove)
+    document.addEventListener('mouseup', onUp)
+  }
+
+  /** Двойной клик по границе столбца — автоподбор ширины по содержимому. */
+  autofitColumn(col) {
+    const canvas = this._canvas || (this._canvas = document.createElement('canvas'))
+    const ctx = canvas.getContext('2d')
+    const sheet = this.sheet
+    let max = 0
+    for (const id of Object.keys(sheet.dataState)) {
+      const [r, c] = parseId(id)
+      if (c !== col || this.merges.get(id)) continue
+      const st = sheet.stylesState[id] || {}
+      const size = st.fontSize ? (/pt$/.test(st.fontSize) ? parseFloat(st.fontSize) * 4 / 3 : parseFloat(st.fontSize)) : 13
+      ctx.font = `${st.fontStyle === 'italic' ? 'italic ' : ''}${st.fontWeight === 'bold' ? 'bold ' : ''}${size}px ${st.fontFamily || 'Calibri, Carlito, Roboto, sans-serif'}`
+      const text = this.display.cell(this.sheetIndex, r, c).text
+      const line = text.split('\n').reduce((a, b) => (b.length > a.length ? b : a), '')
+      max = Math.max(max, ctx.measureText(line).width)
+    }
+    const width = Math.max(30, Math.min(800, Math.ceil(max + 14)))
+    this.$dispatch(actions.tableResize({type: 'col', id: String(col), value: width}))
+  }
+
+  startFillDrag(e) {
+    e.preventDefault()
+    const src = this.range
+    let target = src
+    const preview = this.fillPreview
+    const show = g => {
+      const x = ROW_HEAD_WIDTH + this.geo.cols.offset(g.c1)
+      const y = HEADER_HEIGHT + this.geo.rows.offset(g.r1)
+      preview.style.cssText = `display:block;left:${x}px;top:${y}px;` +
+        `width:${this.geo.cols.span(g.c1, g.c2)}px;height:${this.geo.rows.span(g.r1, g.r2)}px`
+    }
+    let last = e
+    const update = ev => {
+      const hit = this.cellAtClamped(ev)
+      if (!hit) return
+      const [r, c] = hit
+      const down = r - src.r2
+      const up = src.r1 - r
+      const right = c - src.c2
+      const left = src.c1 - c
+      const v = Math.max(down, up)
+      const h = Math.max(right, left)
+      if (v <= 0 && h <= 0) target = src
+      else if (v >= h) target = down > 0 ? {...src, r2: r} : {...src, r1: r}
+      else target = right > 0 ? {...src, c2: c} : {...src, c1: c}
+      show(target)
+    }
+    const onMove = ev => {
+      last = ev
+      update(ev)
+    }
+    show(src)
+    const stop = this.startAutoScroll(() => last, update)
+    const onUp = () => {
+      stop()
+      document.removeEventListener('mousemove', onMove)
+      document.removeEventListener('mouseup', onUp)
+      preview.style.display = 'none'
+      if (target !== src && (target.r1 !== src.r1 || target.r2 !== src.r2 || target.c1 !== src.c1 || target.c2 !== src.c2)) {
+        this.$dispatch(actions.autofill({source: src, target}))
+        this.sel = {ar: target.r1, ac: target.c1, er: target.r2, ec: target.c2}
+        this.afterSelect(false)
+      }
+      this.focus()
+    }
+    document.addEventListener('mousemove', onMove)
+    document.addEventListener('mouseup', onUp)
+  }
+
+  onDblclick(event) {
+    const target = event.target
+    if (target.dataset.resize === 'col') {
+      this.autofitColumn(+target.dataset.col)
+      return
+    }
+    if (target.dataset.resize === 'row') {
+      this.$dispatch(actions.tableResize({type: 'row', id: target.dataset.row, value: this.geo.rows.def}))
+      return
+    }
+    const colH = target.closest('.col-title')
+    const rowH = target.closest('.row-title')
+    if (colH || rowH) {
+      this.renameHeader(colH ? 'col' : 'row', +(colH ? colH.dataset.col : rowH.dataset.row))
+      return
+    }
+    const cell = target.closest('.cell')
+    if (cell && this.mode === 'ready') {
+      const [r, c] = parseId(cell.dataset.id)
+      this.setActive(r, c)
+      this.afterSelect(false)
+      this.startEdit('edit', this.sheet.dataState[`${this.sel.ar}:${this.sel.ac}`] ?? '')
     }
   }
 
-  // автопрокрутка листа, когда курсор у края (для протяжки больших диапазонов)
-  autoScroll(e) {
-    const el = this.$root.$el
-    const r = el.getBoundingClientRect()
-    const m = 28
-    const step = 24
-    if (e.clientY > r.bottom - m) el.scrollTop += step
-    else if (e.clientY < r.top + m) el.scrollTop -= step
-    if (e.clientX > r.right - m) el.scrollLeft += step
-    else if (e.clientX < r.left + m) el.scrollLeft -= step
+  async renameHeader(axis, index) {
+    const sheet = this.sheet
+    const current = (axis === 'col' ? sheet.colTitles : sheet.rowTitles)[index] || ''
+    const title = await promptDialog(
+        t(axis === 'col' ? 'dialog.renameCol' : 'dialog.renameRow', {name: axis === 'col' ? colToLetters(index) : index + 1}),
+        current, {hint: t('dialog.renameHint')})
+    if (title !== null) {
+      const make = axis === 'col' ? actions.setColTitle : actions.setRowTitle
+      this.$dispatch(make({index, title}))
+    }
+    this.focus()
   }
 
-  // drag карточки графика; финальная позиция уходит в стор (undoable)
+  onClick(event) {
+    const action = event.target.closest('[data-action]')?.dataset.action
+    if (action === 'add-row' || action === 'add-col') {
+      this.$dispatch(actions.tableGrow({axis: action === 'add-row' ? 'row' : 'col', count: action === 'add-row' ? 20 : 5}))
+    } else if (action === 'remove-chart') {
+      this.$dispatch(actions.removeChart(event.target.dataset.chart))
+    } else if (action === 'select-all') {
+      const s = this.sheet
+      this.sel = {ar: 0, ac: 0, er: s.rowsCount - 1, ec: s.colsCount - 1}
+      this.afterSelect(false)
+      this.focus()
+    }
+  }
+
   startChartDrag(card, event) {
     event.preventDefault()
     const id = card.dataset.chart
     const startLeft = parseFloat(card.style.left) || 0
     const startTop = parseFloat(card.style.top) || 0
-    const startX = event.pageX
-    const startY = event.pageY
+    const sx = event.pageX
+    const sy = event.pageY
+    const z = this.zoom
     card.classList.add('dragging')
     const onMove = e => {
-      card.style.left = Math.max(0, startLeft + e.pageX - startX) + 'px'
-      card.style.top = Math.max(0, startTop + e.pageY - startY) + 'px'
+      card.style.left = Math.max(0, startLeft + (e.pageX - sx) / z) + 'px'
+      card.style.top = Math.max(0, startTop + (e.pageY - sy) / z) + 'px'
     }
     const onUp = () => {
       document.removeEventListener('mousemove', onMove)
       document.removeEventListener('mouseup', onUp)
       card.classList.remove('dragging')
       this.$dispatch(actions.moveChart({
-        id,
-        x: Math.max(0, parseFloat(card.style.left) || 0),
-        y: Math.max(0, parseFloat(card.style.top) || 0)
+        id, x: Math.max(0, parseFloat(card.style.left) || 0), y: Math.max(0, parseFloat(card.style.top) || 0)
       }))
     }
     document.addEventListener('mousemove', onMove)
     document.addEventListener('mouseup', onUp)
   }
 
-  // drag таблицы-объекта: на отпускании переносим диапазон на целевую ячейку
   startTableDrag(id, event) {
     event.preventDefault()
-    const t = this.activeSheet().tables.find(x => x.id === id)
-    if (!t) {
-      return
-    }
+    const tb = this.sheet.tables.find(x => x.id === id)
+    if (!tb) return
     let lastCell = null
     const onMove = e => {
-      this.autoScroll(e)
       const el = document.elementFromPoint(e.clientX, e.clientY)
-      const cell = el && el.closest && el.closest('[data-type="cell"]')
-      if (lastCell && lastCell !== cell) {
-        lastCell.classList.remove('drop-target')
-      }
+      const cell = el && el.closest && el.closest('.cell')
+      if (lastCell && lastCell !== cell) lastCell.classList.remove('drop-target')
       if (cell) {
         cell.classList.add('drop-target')
         lastCell = cell
@@ -472,251 +1394,572 @@ export class Table extends ExcelComponent {
     const onUp = e => {
       document.removeEventListener('mousemove', onMove)
       document.removeEventListener('mouseup', onUp)
-      if (lastCell) {
-        lastCell.classList.remove('drop-target')
-      }
-      const el = document.elementFromPoint(e.clientX, e.clientY)
-      const cell = el && el.closest && el.closest('[data-type="cell"]')
-      if (cell) {
-        const [tr, tc] = cell.dataset.id.split(':').map(Number)
-        const dRow = tr - t.range.r1
-        const dCol = tc - t.range.c1
-        if (dRow || dCol) {
-          this.applyOp(actions.moveTable({id, dRow, dCol}))
-          return
-        }
+      if (lastCell) lastCell.classList.remove('drop-target')
+      const hit = this.cellAt(e.clientX, e.clientY)
+      if (hit) {
+        const dRow = hit[0] - tb.range.r1
+        const dCol = hit[1] - tb.range.c1
+        if (dRow || dCol) this.$dispatch(actions.moveTable({id, dRow, dCol}))
       }
     }
     document.addEventListener('mousemove', onMove)
     document.addEventListener('mouseup', onUp)
   }
 
-  // выделение целых столбцов/строк протягиванием по заголовкам
-  startHeaderDrag(axis, index, event) {
+  // ---------------- контекстное меню ----------------
+
+  onContextmenu(event) {
+    const target = event.target
+    const colH = target.closest('[data-col-header]')
+    const rowH = target.closest('[data-row-header]')
+    const cell = target.closest('.cell')
+    if (!colH && !rowH && !cell) return
     event.preventDefault()
-    const sheet = this.activeSheet()
-    const selectAxis = (from, to) => {
-      const lo = Math.min(from, to)
-      const hi = Math.max(from, to)
-      const whole = axis === 'col'
-        ? {r1: 0, c1: lo, r2: sheet.rowsCount - 1, c2: hi}
-        : {r1: lo, c1: 0, r2: hi, c2: sheet.colsCount - 1}
-      const r = expandToMerges(sheet, whole)
-      const $cells = []
-      for (let c = r.c1; c <= r.c2; c++) {
-        for (let row = r.r1; row <= r.r2; row++) {
-          $cells.push(this.$root.find(`[data-id="${row}:${c}"]`))
+    if (this.mode !== 'ready') this.commit('none')
+    const g = this.range
+    if (cell) {
+      const [r, c] = parseId(cell.dataset.id)
+      if (r < g.r1 || r > g.r2 || c < g.c1 || c > g.c2) {
+        this.setActive(r, c)
+        this.afterSelect(false)
+      }
+    } else if (colH) {
+      const c = +colH.dataset.col
+      if (c < g.c1 || c > g.c2 || g.r1 !== 0) this.startHeaderDragOnce('col', c)
+    } else if (rowH) {
+      const r = +rowH.dataset.row
+      if (r < g.r1 || r > g.r2 || g.c1 !== 0) this.startHeaderDragOnce('row', r)
+    }
+    const sel = this.range
+    const rows = sel.r2 - sel.r1 + 1
+    const cols = sel.c2 - sel.c1 + 1
+    const items = [
+      {label: t('menu.cut'), icon: 'content_cut', hint: 'Ctrl+X', onClick: () => this.command('cut')},
+      {label: t('menu.copy'), icon: 'content_copy', hint: 'Ctrl+C', onClick: () => this.command('copy')},
+      {label: t('menu.paste'), icon: 'content_paste', hint: 'Ctrl+V', onClick: () => this.command('paste')},
+      {divider: true}
+    ]
+    if (!cell || colH) {
+      items.push(
+          {label: t('menu.insertColsLeft', {n: cols}), icon: 'view_week', onClick: () => this.command('insertCols', 'left')},
+          {label: t('menu.insertColsRight', {n: cols}), onClick: () => this.command('insertCols', 'right')},
+          {label: t('menu.deleteCols', {n: cols}), danger: true, onClick: () => this.command('deleteCols')})
+    }
+    if (!cell || rowH) {
+      items.push(
+          {label: t('menu.insertRowsAbove', {n: rows}), icon: 'table_rows', onClick: () => this.command('insertRows', 'above')},
+          {label: t('menu.insertRowsBelow', {n: rows}), onClick: () => this.command('insertRows', 'below')},
+          {label: t('menu.deleteRows', {n: rows}), danger: true, onClick: () => this.command('deleteRows')})
+    }
+    if (cell) {
+      items.push(
+          {label: t('menu.insertRowsAbove', {n: rows}), icon: 'table_rows', onClick: () => this.command('insertRows', 'above')},
+          {label: t('menu.insertColsLeft', {n: cols}), icon: 'view_week', onClick: () => this.command('insertCols', 'left')},
+          {label: t('menu.deleteRows', {n: rows}), danger: true, onClick: () => this.command('deleteRows')},
+          {label: t('menu.deleteCols', {n: cols}), danger: true, onClick: () => this.command('deleteCols')},
+          {divider: true},
+          {label: t('menu.clearContents'), icon: 'backspace', hint: 'Del', onClick: () => this.command('clear', 'contents')},
+          {label: t('menu.clearFormats'), icon: 'format_clear', onClick: () => this.command('clear', 'formats')},
+          {divider: true},
+          {label: t('menu.sortAsc'), icon: 'arrow_upward', onClick: () => this.command('sort', true)},
+          {label: t('menu.sortDesc'), icon: 'arrow_downward', onClick: () => this.command('sort', false)},
+          {divider: true})
+      const [r, c] = parseId(cell.dataset.id)
+      const merged = findMerge(this.sheet, r, c)
+      if (merged) {
+        items.push({label: t('menu.unmerge'), icon: 'call_split', onClick: () => this.command('merge')})
+      } else if (rows > 1 || cols > 1) {
+        items.push({label: t('menu.merge'), icon: 'call_merge', onClick: () => this.command('merge')})
+      }
+      items.push({
+        label: t('menu.freezeHere'),
+        icon: 'ac_unit',
+        onClick: () => this.command('freeze', 'panes')
+      })
+      if (this.sheet.freeze) {
+        items.push({label: t('menu.unfreeze'), onClick: () => this.command('freeze', 'none')})
+      }
+      for (const tb of this.sheet.tables || []) {
+        const g2 = tb.range
+        if (r >= g2.r1 && r <= g2.r2 && c >= g2.c1 && c <= g2.c2) {
+          items.push({divider: true}, {
+            label: t('menu.removeTable', {name: escapeHtml(tb.name)}),
+            danger: true,
+            onClick: () => this.$dispatch(actions.removeTable(tb.id))
+          })
         }
       }
-      const valid = $cells.filter($c => $c.$el)
-      this.selection.selectGroup(valid)
-      if (valid[0]) {
-        this.selection.current = valid[0]
-      }
+    } else {
+      items.push({divider: true}, {
+        label: t(colH ? 'menu.autofitCol' : 'menu.resetRow'),
+        onClick: () => (colH ? this.autofitColumn(+colH.dataset.col)
+          : this.$dispatch(actions.tableResize({type: 'row', id: rowH.dataset.row, value: this.geo.rows.def})))
+      }, {
+        label: t(colH ? 'menu.renameCol' : 'menu.renameRow'),
+        onClick: () => this.renameHeader(colH ? 'col' : 'row', +(colH ? colH.dataset.col : rowH.dataset.row))
+      })
     }
-    selectAxis(index, index)
-    const sel = axis === 'col' ? '[data-col-header]' : '[data-row-header]'
-    const onMove = e => {
-      this.autoScroll(e)
-      const el = document.elementFromPoint(e.clientX, e.clientY)
-      const h = el && el.closest && el.closest(sel)
-      if (h) {
-        selectAxis(index, +(axis === 'col' ? h.dataset.col : h.dataset.row))
-      }
-    }
-    const onUp = () => {
-      document.removeEventListener('mousemove', onMove)
-      document.removeEventListener('mouseup', onUp)
-    }
-    document.addEventListener('mousemove', onMove)
-    document.addEventListener('mouseup', onUp)
+    showContextMenu(event.clientX, event.clientY, items)
   }
 
-  hasCellFocus() {
+  startHeaderDragOnce(axis, index) {
+    const s = this.sheet
+    if (axis === 'col') this.sel = {ar: 0, ac: index, er: s.rowsCount - 1, ec: index}
+    else this.sel = {ar: index, ac: 0, er: index, ec: s.colsCount - 1}
+    this.afterSelect(false)
+  }
+
+  // ---------------- буфер обмена ----------------
+
+  ownsFocus() {
     const a = document.activeElement
-    return !!(a && a.dataset && a.dataset.type === 'cell' && this.$root.$el.contains(a))
+    return a === this.ta && this.mode === 'ready'
+  }
+
+  buildClipboard() {
+    const g = this.range
+    const sheet = this.sheet
+    const cells = []
+    const tsv = []
+    const html = []
+    for (let r = g.r1; r <= g.r2; r++) {
+      const line = []
+      const tline = []
+      const hline = []
+      for (let c = g.c1; c <= g.c2; c++) {
+        const id = `${r}:${c}`
+        const st = sheet.stylesState[id]
+        line.push({value: sheet.dataState[id] || '', style: st})
+        const text = this.display.cell(this.sheetIndex, r, c).text
+        tline.push(/[\t\n"]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text)
+        const css = st ? cellCss({...st, border: undefined}, {align: st.textAlign || 'left'})
+            .replace(/justify-content:[^;]+;|align-items:[^;]+;/g, '') : ''
+        hline.push(`<td style="${escapeHtml(css)}">${escapeHtml(text).replace(/\n/g, '<br>')}</td>`)
+      }
+      cells.push(line)
+      tsv.push(tline.join('\t'))
+      html.push(`<tr>${hline.join('')}</tr>`)
+    }
+    const merges = (sheet.merges || [])
+        .filter(m => m.r1 >= g.r1 && m.r2 <= g.r2 && m.c1 >= g.c1 && m.c2 <= g.c2)
+        .map(m => ({r1: m.r1 - g.r1, c1: m.c1 - g.c1, r2: m.r2 - g.r1, c2: m.c2 - g.c1}))
+    this.clipboard = {cells, merges, row: g.r1, col: g.c1, tsv: tsv.join('\n'), range: g, sheet: this.sheetIndex}
+    return {text: this.clipboard.tsv, html: `<table>${html.join('')}</table>`}
   }
 
   onCopy(e) {
-    if (!this.hasCellFocus()) {
-      return
-    }
-    // даём нативно скопировать выделенный текст внутри одной ячейки
-    const sel = window.getSelection()
-    if (this.selection.selectedIds.length <= 1 && sel && !sel.isCollapsed) {
-      return
-    }
-    const range = this.selectionRange()
-    if (!range) {
-      return
-    }
-    const sheet = this.activeSheet()
-    const ctx = {getRaw: id => sheet.dataState[id]}
-    const cells = []
-    const tsvRows = []
-    for (let r = range.r1; r <= range.r2; r++) {
-      const line = []
-      const tline = []
-      for (let c = range.c1; c <= range.c2; c++) {
-        const id = `${r}:${c}`
-        line.push({value: sheet.dataState[id] || '', style: sheet.stylesState[id] || {}})
-        tline.push(String(evaluateCell(id, ctx)))
-      }
-      cells.push(line)
-      tsvRows.push(tline.join('\t'))
-    }
-    const merges = (sheet.merges || [])
-        .filter(m => m.r1 >= range.r1 && m.r2 <= range.r2 && m.c1 >= range.c1 && m.c2 <= range.c2)
-        .map(m => ({r1: m.r1 - range.r1, c1: m.c1 - range.c1, r2: m.r2 - range.r1, c2: m.c2 - range.c1}))
-    this.clipboard = {cells, merges, row: range.r1, col: range.c1}
-    this.lastCopiedTsv = tsvRows.join('\n')
+    if (!this.ownsFocus()) return
+    const {text, html} = this.buildClipboard()
+    this.cutRange = null
     if (e.clipboardData) {
-      e.clipboardData.setData('text/plain', this.lastCopiedTsv)
+      e.clipboardData.setData('text/plain', text)
+      e.clipboardData.setData('text/html', html)
       e.preventDefault()
     }
+    this.paintSelection()
+  }
+
+  onCut(e) {
+    if (!this.ownsFocus()) return
+    const {text, html} = this.buildClipboard()
+    this.cutRange = this.range
+    if (e.clipboardData) {
+      e.clipboardData.setData('text/plain', text)
+      e.clipboardData.setData('text/html', html)
+      e.preventDefault()
+    }
+    this.paintSelection()
   }
 
   onPaste(e) {
-    if (!this.hasCellFocus()) {
-      return
-    }
+    if (!this.ownsFocus()) return
     e.preventDefault()
     const text = e.clipboardData ? e.clipboardData.getData('text/plain') : ''
-    const [row, col] = this.selection.current.id().split(':').map(Number)
-    let cells
-    let merges = []
-    if (this.clipboard && text === this.lastCopiedTsv) {
-      merges = this.clipboard.merges
-      // внутренний буфер: формулы (со сдвигом относительных ссылок) и стили
-      const dRow = row - this.clipboard.row
-      const dCol = col - this.clipboard.col
-      cells = this.clipboard.cells.map(line => line.map(c => ({
-        ...c,
-        value: translateFormula(c.value, dRow, dCol)
-      })))
-    } else if (text) {
-      cells = text.replace(/\r/g, '').split('\n')
-          .map(line => line.split('\t').map(v => ({value: v})))
-      const last = cells[cells.length - 1]
-      if (last && last.length === 1 && last[0].value === '') {
-        cells.pop()
-      }
-    } else {
-      return
-    }
-    this.applyOp(actions.pasteRange({row, col, cells, merges}))
+    this.pasteText(text)
   }
 
-  // id ячеек прямоугольника между двумя ячейками, расширенного до границ объединений
-  rectIds($a, $b) {
-    const a = $a.id(true)
-    const b = $b.id(true)
-    const r = expandToMerges(this.activeSheet(), {
-      r1: Math.min(a.row, b.row), c1: Math.min(a.col, b.col),
-      r2: Math.max(a.row, b.row), c2: Math.max(a.col, b.col)
-    })
-    const ids = []
-    for (let c = r.c1; c <= r.c2; c++) {
-      for (let row = r.r1; row <= r.r2; row++) {
-        ids.push(`${row}:${c}`)
+  pasteText(text) {
+    const {ar: row, ac: col} = this.sel
+    const clip = this.clipboard
+    const norm = s => String(s || '').replace(/\r/g, '').replace(/\n$/, '')
+    if (clip && (text === undefined || norm(text) === norm(clip.tsv))) {
+      if (this.cutRange && clip.sheet === this.sheetIndex) {
+        const g = this.cutRange
+        this.$dispatch(actions.moveRange({range: g, dRow: row - g.r1, dCol: col - g.c1}))
+        this.cutRange = null
+        this.clipboard = null
+      } else {
+        const dRow = row - clip.row
+        const dCol = col - clip.col
+        const cells = clip.cells.map(line => line.map(c => ({...c, value: translateFormula(c.value, dRow, dCol)})))
+        this.$dispatch(actions.pasteRange({row, col, cells, merges: clip.merges}))
       }
+      const h = clip.cells.length
+      const w = clip.cells[0]?.length || 1
+      this.sel = {ar: row, ac: col, er: row + h - 1, ec: col + w - 1}
+      this.afterSelect(false)
+      return
     }
+    if (!text) return
+    const rows = parseTsv(text)
+    const cells = rows.map(line => line.map(v => ({value: v.startsWith('=') ? v : v})))
+    this.$dispatch(actions.pasteRange({row, col, cells, merges: []}))
+    this.sel = {ar: row, ac: col, er: row + rows.length - 1, ec: col + Math.max(...rows.map(l => l.length)) - 1}
+    this.afterSelect(false)
+  }
+
+  // ---------------- команды (лента, меню, горячие клавиши) ----------------
+
+  rangeIds(g = this.range) {
+    const ids = []
+    const area = (g.r2 - g.r1 + 1) * (g.c2 - g.c1 + 1)
+    if (area > MAX_STYLE_CELLS) {
+      // огромное выделение (весь лист) — стилизуем только используемую область
+      const [lr, lc] = this.lastUsedCell()
+      g = {r1: g.r1, c1: g.c1, r2: Math.min(g.r2, lr), c2: Math.min(g.c2, lc)}
+    }
+    for (let r = g.r1; r <= g.r2; r++) for (let c = g.c1; c <= g.c2; c++) ids.push(`${r}:${c}`)
     return ids
   }
 
-  // выделяет прямоугольник от якоря (current) до $target
-  selectTo($target) {
-    const $cells = this.rectIds($target, this.selection.current)
-        .map(id => this.$root.find(`[data-id="${id}"]`))
-        .filter($c => $c.$el)
-    this.selection.selectGroup($cells)
+  activeStyle() {
+    return this.sheet.stylesState[`${this.sel.ar}:${this.sel.ac}`] || {}
   }
 
-  // протягивание мышкой: выделяем прямоугольник ячеек до отпускания кнопки
-  startDragSelect($anchor) {
-    let moved = false
-    const onMove = e => {
-      const el = document.elementFromPoint(e.clientX, e.clientY)
-      const cell = el && el.closest && el.closest('[data-type="cell"]')
-      if (!cell || cell.dataset.id === $anchor.id()) {
-        return
-      }
-      moved = true
-      const $cells = this.rectIds($anchor, $(cell))
-          .map(id => this.$root.find(`[data-id="${id}"]`))
-          .filter($c => $c.$el)
-      this.selection.selectGroup($cells)
-    }
-    const onUp = () => {
-      document.removeEventListener('mousemove', onMove)
-      document.removeEventListener('mouseup', onUp)
-      // убираем нативное выделение текста, оставшееся от протягивания
-      if (moved) {
-        const sel = window.getSelection()
-        if (sel) {
-          sel.removeAllRanges()
+  patch(patch) {
+    if (this.mode !== 'ready') this.commit('none')
+    this.$dispatch(actions.patchStyles({ids: this.rangeIds(), patch}))
+    this.focus()
+  }
+
+  toggleStyle(prop, value) {
+    const on = this.activeStyle()[prop] === value
+    this.patch({[prop]: on ? undefined : value})
+  }
+
+  toggleDecoration(part) {
+    const cur = (this.activeStyle().textDecoration || '').split(' ').filter(p => p && p !== 'none')
+    const has = cur.includes(part)
+    const next = has ? cur.filter(p => p !== part) : [...cur, part]
+    next.sort((a, b) => (a === 'underline' ? -1 : b === 'underline' ? 1 : 0))
+    this.patch({textDecoration: next.length ? next.join(' ') : undefined})
+  }
+
+  fillDirection(dir) {
+    const g = this.range
+    if (dir === 'down') {
+      if (g.r1 === g.r2) {
+        if (g.r1 === 0) return
+        this.$dispatch(actions.autofill({source: {...g, r1: g.r1 - 1, r2: g.r1 - 1}, target: {...g, r1: g.r1 - 1}}))
+      } else {
+        // Ctrl+D копирует первую строку выделения (без продолжения ряда)
+        const cells = {}
+        const styles = {}
+        for (let r = g.r1 + 1; r <= g.r2; r++) {
+          for (let c = g.c1; c <= g.c2; c++) {
+            const raw = this.sheet.dataState[`${g.r1}:${c}`] ?? ''
+            cells[`${r}:${c}`] = raw === '' ? null : translateFormula(raw, r - g.r1, 0)
+            styles[`${r}:${c}`] = this.sheet.stylesState[`${g.r1}:${c}`] ?? null
+          }
         }
+        this.$dispatch(actions.setCells({cells, styles}))
       }
-    }
-    document.addEventListener('mousemove', onMove)
-    document.addEventListener('mouseup', onUp)
-  }
-
-  onKeydown(event) {
-    const keys = [
-      'Enter',
-      'Tab',
-      'ArrowLeft',
-      'ArrowRight',
-      'ArrowDown',
-      'ArrowUp'
-    ]
-    const {key} = event
-    if (keys.includes(key) && !event.shiftKey) {
-      // не перехватываем навигацию во время правки заголовка
-      if (event.target.hasAttribute('data-col-header') ||
-          event.target.hasAttribute('data-row-header')) {
-        return
-      }
-      event.preventDefault()
-      const id = this.mergeAwarePos(key, this.selection.current.id(true))
-      let $next = this.$root.find(nextSelector(key, id))
-      // за краем листа ячейки нет — остаёмся на месте (иначе падение на null)
-      if ($next.$el) {
-        // попали в скрытую часть объединения -> выделяем его главную ячейку
-        const {row, col} = $next.id(true)
-        const m = findMerge(this.activeSheet(), row, col)
-        if (m && (row !== m.r1 || col !== m.c1)) {
-          $next = this.$root.find(`[data-id="${m.r1}:${m.c1}"]`)
+    } else {
+      if (g.c1 === g.c2) {
+        if (g.c1 === 0) return
+        this.$dispatch(actions.autofill({source: {...g, c1: g.c1 - 1, c2: g.c1 - 1}, target: {...g, c1: g.c1 - 1}}))
+      } else {
+        const cells = {}
+        const styles = {}
+        for (let r = g.r1; r <= g.r2; r++) {
+          for (let c = g.c1 + 1; c <= g.c2; c++) {
+            const raw = this.sheet.dataState[`${r}:${g.c1}`] ?? ''
+            cells[`${r}:${c}`] = raw === '' ? null : translateFormula(raw, 0, c - g.c1)
+            styles[`${r}:${c}`] = this.sheet.stylesState[`${r}:${g.c1}`] ?? null
+          }
         }
-        this.selectCell($next)
+        this.$dispatch(actions.setCells({cells, styles}))
       }
     }
   }
 
-  // точка, от которой считаем шаг стрелки: выход за край объединения и привязка
-  // цели к главной ячейке объединения (скрытые ячейки выделять нельзя)
-  mergeAwarePos(key, {row, col}) {
-    const sheet = this.activeSheet()
-    const m = findMerge(sheet, row, col)
-    if (m) {
-      if (key === 'Enter' || key === 'ArrowDown') row = m.r2
-      if (key === 'Tab' || key === 'ArrowRight') col = m.c2
+  insertNow(time) {
+    const d = new Date()
+    const p = n => String(n).padStart(2, '0')
+    const text = time
+      ? `${p(d.getHours())}:${p(d.getMinutes())}`
+      : `${p(d.getDate())}.${p(d.getMonth() + 1)}.${d.getFullYear()}`
+    this.startEdit('enter', text)
+  }
+
+  openFind(replace) {
+    openFindDialog({
+      replace,
+      sheet: () => this.sheet,
+      display: () => this.display,
+      sheetIndex: () => this.sheetIndex,
+      start: () => [this.sel.ar, this.sel.ac],
+      select: (r, c) => {
+        this.setActive(r, c)
+        this.afterSelect()
+      },
+      apply: cells => this.$dispatch(actions.setCells({cells})),
+      done: () => this.focus()
+    })
+  }
+
+  autosum(fn) {
+    const s = this.sheet
+    const g = this.range
+    const isNum = (r, c) => {
+      const raw = s.dataState[`${r}:${c}`]
+      if (!raw) return false
+      return typeof this.display.cell(this.sheetIndex, r, c).value === 'number'
     }
-    return {row, col}
+    if (g.r1 === g.r2 && g.c1 === g.c2) {
+      const {ar: r, ac: c} = this.sel
+      let top = r - 1
+      while (top >= 0 && isNum(top, c)) top--
+      let formula
+      if (top < r - 1) {
+        formula = `=${fn}(${refText(top + 1, c)}:${refText(r - 1, c)})`
+      } else {
+        let left = c - 1
+        while (left >= 0 && isNum(r, left)) left--
+        formula = left < c - 1 ? `=${fn}(${refText(r, left + 1)}:${refText(r, c - 1)})` : `=${fn}()`
+      }
+      this.startEdit('edit', formula)
+      if (formula.endsWith('()')) this.ta.setSelectionRange(formula.length - 1, formula.length - 1)
+      return
+    }
+    // выделен диапазон: итоги под каждым столбцом
+    const cells = {}
+    const below = g.r2 + 1
+    for (let c = g.c1; c <= g.c2; c++) {
+      cells[`${below}:${c}`] = `=${fn}(${refText(g.r1, c)}:${refText(g.r2, c)})`
+    }
+    this.$dispatch(actions.setCells({cells}))
   }
 
-  updateTextInStore(value) {
-    this.$dispatch(actions.changeText({
-      id: this.selection.current.id(),
-      value
-    }))
+  async insertTable() {
+    let g = this.range
+    if (g.r1 === g.r2 && g.c1 === g.c2) g = currentRegion(this.sheet, g.r1, g.c1)
+    const count = (this.sheet.tables || []).length + 1
+    const name = await promptDialog(t('dialog.tableName'), `${t('table.defaultName')} ${count}`)
+    if (name !== null) {
+      this.$dispatch(actions.addTable({name: name.trim() || `${t('table.defaultName')} ${count}`, range: g}))
+    }
+    this.focus()
   }
 
-  onInput(event) {
-    const $cell = $(event.target)
-    const text = $cell.text()
-    $cell.attr('data-value', text)
-    this.updateTextInStore(text)
+  insertChart(type) {
+    let g = this.range
+    if (g.r1 === g.r2 && g.c1 === g.c2) g = currentRegion(this.sheet, g.r1, g.c1)
+    const el = this.$root.$el
+    // карточка появляется в видимой части листа
+    const x = el.scrollLeft / this.zoom + 80
+    const y = el.scrollTop / this.zoom + 60
+    this.$dispatch(actions.addChart({type, title: '', range: g}))
+    const charts = this.sheet.charts
+    const last = charts[charts.length - 1]
+    if (last) this.$dispatch(actions.moveChart({id: last.id, x, y}))
   }
+
+  async customFormat() {
+    const cur = this.activeStyle().numFmt || 'General'
+    const fmt = await promptDialog(t('dialog.customFormat'), cur, {hint: t('dialog.customFormatHint')})
+    if (fmt !== null) this.patch({numFmt: fmt.trim() && fmt.trim() !== 'General' ? fmt.trim() : undefined})
+    this.focus()
+  }
+
+  command(name, arg) {
+    if (name === 'focus') {
+      this.focus()
+      return
+    }
+    if (name === 'nowDate') {
+      this.insertNow(false)
+      return
+    }
+    if (this.mode !== 'ready' && !['zoom'].includes(name)) this.commit('none')
+    const g = this.range
+    switch (name) {
+      case 'style':
+        this.patch(arg)
+        break
+      case 'toggle':
+        this.toggleStyle(arg.prop, arg.value)
+        break
+      case 'decoration':
+        this.toggleDecoration(arg)
+        break
+      case 'fontSize': {
+        const cur = parseFloat(this.activeStyle().fontSize) || 11
+        const sizes = [6, 8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 36, 48, 72]
+        const next = arg > 0 ? sizes.find(s => s > cur) || cur : [...sizes].reverse().find(s => s < cur) || cur
+        this.patch({fontSize: next + 'pt'})
+        break
+      }
+      case 'border':
+        this.$dispatch(actions.setBorders({range: g, mode: arg.mode, color: arg.color}))
+        break
+      case 'numFmt':
+        this.patch({numFmt: arg && arg !== 'General' ? arg : undefined})
+        break
+      case 'customFormat':
+        this.customFormat()
+        return
+      case 'decimals': {
+        const st = this.activeStyle()
+        const v = this.display.cell(this.sheetIndex, this.sel.ar, this.sel.ac).value
+        this.patch({numFmt: changeDecimals(st.numFmt, arg, typeof v === 'number' ? v : 0)})
+        break
+      }
+      case 'merge': {
+        const existing = findMerge(this.sheet, g.r1, g.c1)
+        const same = existing && existing.r1 === g.r1 && existing.c1 === g.c1 && existing.r2 === g.r2 && existing.c2 === g.c2
+        if (same || (g.r1 === g.r2 && g.c1 === g.c2 && existing)) {
+          this.$dispatch(actions.unmergeCells(existing))
+        } else if (g.r1 !== g.r2 || g.c1 !== g.c2) {
+          this.$dispatch(actions.mergeCells(g))
+          if (arg === 'center') {
+            this.$dispatch(actions.patchStyles({ids: [`${g.r1}:${g.c1}`], patch: {textAlign: 'center', verticalAlign: 'middle'}}))
+          }
+          this.sel = {ar: g.r1, ac: g.c1, er: g.r2, ec: g.c2}
+        }
+        break
+      }
+      case 'wrap':
+        this.patch({wrap: this.activeStyle().wrap ? undefined : true})
+        break
+      case 'clear':
+        this.$dispatch(actions.clearRange({range: g, what: arg}))
+        break
+      case 'sort': {
+        let rg = g
+        if (g.r1 === g.r2 && g.c1 === g.c2) rg = currentRegion(this.sheet, g.r1, g.c1)
+        const header = guessHeader(this.sheet, rg)
+        this.$dispatch(actions.sortRange({range: rg, col: this.sel.ac, asc: !!arg, header}))
+        break
+      }
+      case 'autosum':
+        this.autosum(arg || 'SUM')
+        return
+      case 'freeze': {
+        const kinds = {
+          none: [0, 0],
+          row: [1, 0],
+          col: [0, 1],
+          panes: [this.sel.ar, this.sel.ac]
+        }
+        const [rows, cols] = kinds[arg] || [0, 0]
+        this.$dispatch(actions.setFreeze(rows, cols))
+        break
+      }
+      case 'grid':
+        this.$dispatch(actions.toggleGrid())
+        break
+      case 'zoom':
+        this.setZoom(arg)
+        return
+      case 'insertTable':
+        this.insertTable()
+        return
+      case 'chart':
+        this.insertChart(arg)
+        break
+      case 'find':
+        this.openFind(!!arg)
+        return
+      case 'copy':
+        this.focus()
+        document.execCommand('copy')
+        break
+      case 'cut':
+        this.focus()
+        document.execCommand('cut')
+        break
+      case 'paste':
+        this.focus()
+        if (navigator.clipboard && navigator.clipboard.readText) {
+          navigator.clipboard.readText().then(text => this.pasteText(text)).catch(() => this.pasteText(undefined))
+        } else {
+          this.pasteText(undefined)
+        }
+        break
+      case 'insertRows': {
+        const n = g.r2 - g.r1 + 1
+        this.$dispatch(actions.tableInsert({axis: 'row', index: arg === 'below' ? g.r2 + 1 : g.r1, count: n}))
+        break
+      }
+      case 'insertCols': {
+        const n = g.c2 - g.c1 + 1
+        this.$dispatch(actions.tableInsert({axis: 'col', index: arg === 'right' ? g.c2 + 1 : g.c1, count: n}))
+        break
+      }
+      case 'deleteRows':
+        this.$dispatch(actions.tableDelete({axis: 'row', index: g.r1, count: g.r2 - g.r1 + 1}))
+        this.setActive(g.r1, this.sel.ac)
+        break
+      case 'deleteCols':
+        this.$dispatch(actions.tableDelete({axis: 'col', index: g.c1, count: g.c2 - g.c1 + 1}))
+        this.setActive(this.sel.ar, g.c1)
+        break
+      case 'painter':
+        this.painter = {...this.activeStyle()}
+        this.$root.$el.classList.add('painting')
+        break
+      case 'fill':
+        this.fillDirection(arg)
+        break
+      default:
+        break
+    }
+    this.clampSelection()
+    this.afterSelect(false)
+    this.focus()
+  }
+
+  applyPainter() {
+    const st = this.painter
+    this.painter = null
+    this.$root.$el.classList.remove('painting')
+    const styles = {}
+    for (const id of this.rangeIds()) styles[id] = Object.keys(st).length ? {...st} : null
+    this.$dispatch(actions.setCells({cells: {}, styles}))
+  }
+}
+
+/** Разбор TSV из буфера (кавычки, переводы строк внутри ячеек — как отдаёт Excel). */
+export function parseTsv(text) {
+  const src = String(text).replace(/\r\n?/g, '\n').replace(/\n$/, '')
+  const rows = [[]]
+  let field = ''
+  let quoted = false
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i]
+    if (quoted) {
+      if (ch === '"' && src[i + 1] === '"') {
+        field += '"'
+        i++
+      } else if (ch === '"') {
+        quoted = false
+      } else {
+        field += ch
+      }
+    } else if (ch === '"' && field === '') {
+      quoted = true
+    } else if (ch === '\t') {
+      rows[rows.length - 1].push(field)
+      field = ''
+    } else if (ch === '\n') {
+      rows[rows.length - 1].push(field)
+      rows.push([])
+      field = ''
+    } else {
+      field += ch
+    }
+  }
+  rows[rows.length - 1].push(field)
+  return rows
 }

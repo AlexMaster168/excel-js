@@ -1,6 +1,6 @@
 import type {Reducer, Store} from '@core/types'
 
-/** Минималистичный redux-подобный стор. */
+/** Минималистичный redux-подобный стор (состояние иммутабельно). */
 export function createStore<S, A extends {type: string}>(
     rootReducer: Reducer<S, A>,
     initialState: S
@@ -21,8 +21,11 @@ export function createStore<S, A extends {type: string}>(
       state = rootReducer(state, action)
       listeners.forEach(listener => listener(state))
     },
+    // Редьюсер иммутабельный, поэтому отдаём ссылку без копирования: снимки для
+    // undo/redo и сравнение изменений работают по ссылкам (structural sharing).
+    // Мутировать полученное состояние нельзя.
     getState() {
-      return JSON.parse(JSON.stringify(state)) as S
+      return state
     }
   }
 }

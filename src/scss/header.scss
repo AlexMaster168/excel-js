@@ -1,39 +1,98 @@
-@import "variables";
-@import "mixins";
+@use "variables" as *;
 
 .excel__header {
-  position: absolute;
-  top: 0;
-  right: 0;
-  left: 0;
+  flex: none;
   height: $header-height;
-  padding: 8px 4px 0;
   display: flex;
+  align-items: center;
   justify-content: space-between;
+  gap: 12px;
+  padding: 0 8px;
+  background: $accent;
+  color: #fff;
 
-  & .input {
-    margin: 0;
-    padding: 2px 7px;
-    min-width: 1px;
-    color: #000;
+  .hd-left,
+  .hd-right {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .hd-left {
+    flex: 1;
+  }
+
+  .hd-logo {
+    display: flex;
+    color: #fff;
+    margin-right: 4px;
+    text-decoration: none;
+
+    i {
+      font-size: 24px;
+    }
+  }
+
+  .hd-quick {
+    display: flex;
+    padding-right: 8px;
+    margin-right: 4px;
+    border-right: 1px solid rgba(255, 255, 255, .3);
+  }
+
+  .hd-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    height: 30px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: #fff;
+    cursor: pointer;
+
+    i {
+      font-size: 20px;
+    }
+
+    &:hover {
+      background: rgba(255, 255, 255, .18);
+    }
+  }
+
+  .hd-title {
+    min-width: 120px;
+    max-width: 480px;
+    width: 40%;
+    height: 28px;
+    padding: 0 8px;
     border: 1px solid transparent;
-    border-radius: 2px;
-    height: 20px;
-    font-size: 18px;
-    line-height: 22px;
+    border-radius: 4px;
+    background: transparent;
+    color: #fff;
+    font-size: 15px;
     outline: none;
 
     &:hover {
-      border: 1px solid $border-color;
+      border-color: rgba(255, 255, 255, .4);
     }
 
     &:focus {
-      border: 2px solid #1a73e8;
+      background: #fff;
+      color: $text;
     }
   }
 
-  .button {
-    @include button(red);
+  .hd-lang {
+    height: 28px;
+    margin: 0 4px;
+    padding: 0 4px;
+    border: 1px solid rgba(255, 255, 255, .4);
+    border-radius: 4px;
+    background: $accent-dark;
+    color: #fff;
+    cursor: pointer;
   }
-
 }

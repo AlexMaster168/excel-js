@@ -1,61 +1,245 @@
-@import "variables";
+@use "variables" as *;
 
 .dialog-overlay {
   position: fixed;
   inset: 0;
-  z-index: 6000;
+  z-index: 4000;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: center;
-  background: rgba(0, 0, 0, .3);
+  padding-top: 15vh;
+  background: rgba(0, 0, 0, .25);
 }
 
 .dialog {
-  width: 320px;
+  width: 380px;
+  max-width: calc(100vw - 32px);
   padding: 18px;
   background: #fff;
   border-radius: 8px;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, .3);
+  box-shadow: 0 16px 48px rgba(0, 0, 0, .3);
 
   &__title {
     display: block;
     margin-bottom: 10px;
     font-size: 14px;
-    color: #333;
+    font-weight: 600;
+    line-height: 1.4;
   }
 
   &__input {
     width: 100%;
-    box-sizing: border-box;
-    padding: 8px 10px;
-    border: 1px solid $border-color;
+    height: 32px;
+    padding: 0 10px;
+    border: 1px solid #c8c8c8;
     border-radius: 4px;
-    font-size: 14px;
+    font: inherit;
+    font-size: 13px;
     outline: none;
 
     &:focus {
-      border-color: $primary-color;
+      border-color: $accent;
     }
+  }
+
+  &__hint {
+    margin-top: 6px;
+    color: $muted;
+    font-size: 11px;
+    line-height: 1.4;
   }
 
   &__buttons {
     display: flex;
     justify-content: flex-end;
     gap: 8px;
-    margin-top: 14px;
+    margin-top: 16px;
+  }
+}
+
+.dialog__btn {
+  padding: 6px 16px;
+  border: 1px solid #c8c8c8;
+  border-radius: 4px;
+  background: #fff;
+  cursor: pointer;
+
+  &:hover {
+    background: #f3f3f3;
   }
 
-  &__btn {
-    padding: 6px 16px;
-    border: 1px solid $border-color;
-    border-radius: 4px;
-    background: #fff;
-    cursor: pointer;
+  &--primary {
+    border-color: $accent;
+    background: $accent;
+    color: #fff;
 
-    &--primary {
-      border-color: $primary-color;
-      background: $primary-color;
-      color: #fff;
+    &:hover {
+      background: $accent-dark;
     }
   }
+
+  &--danger {
+    border-color: $danger;
+    background: $danger;
+  }
+}
+
+.find-dialog {
+  position: fixed;
+  top: 150px;
+  right: 24px;
+  z-index: 3500;
+  width: 360px;
+  padding: 12px 14px;
+  background: #fff;
+  border: 1px solid $border-color;
+  border-radius: 8px;
+  box-shadow: 0 12px 36px rgba(0, 0, 0, .22);
+
+  &__head {
+    display: flex;
+    justify-content: space-between;
+    margin-bottom: 10px;
+    font-size: 14px;
+    font-weight: 600;
+  }
+
+  &__close {
+    border: none;
+    background: none;
+    font-size: 18px;
+    color: #999;
+    cursor: pointer;
+  }
+
+  &__row {
+    display: grid;
+    grid-template-columns: 96px 1fr;
+    align-items: center;
+    margin-bottom: 6px;
+
+    input {
+      height: 28px;
+      padding: 0 8px;
+      border: 1px solid #c8c8c8;
+      border-radius: 4px;
+      outline: none;
+
+      &:focus {
+        border-color: $accent;
+      }
+    }
+  }
+
+  &__opts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 14px;
+    margin: 8px 0;
+    color: #444;
+  }
+
+  &__buttons {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+
+  &__status {
+    min-height: 16px;
+    margin-top: 6px;
+    color: $muted;
+  }
+
+  .find-replace {
+    display: none;
+  }
+
+  &.with-replace .find-replace {
+    display: initial;
+  }
+
+  &.with-replace .find-dialog__row.find-replace {
+    display: grid;
+  }
+}
+
+.toasts {
+  position: fixed;
+  right: 16px;
+  bottom: 44px;
+  z-index: 5000;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 420px;
+}
+
+.toast {
+  position: relative;
+  padding: 10px 30px 10px 14px;
+  background: #fff;
+  border-left: 4px solid #2b7cd3;
+  border-radius: 6px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .2);
+  line-height: 1.45;
+  animation: toast-in .2s ease-out;
+
+  div:first-child {
+    font-weight: 600;
+  }
+
+  &--success { border-left-color: $accent; }
+  &--warning { border-left-color: #e0a100; }
+  &--error { border-left-color: $danger; }
+
+  &__close {
+    position: absolute;
+    top: 6px;
+    right: 8px;
+    border: none;
+    background: none;
+    font-size: 16px;
+    color: #999;
+    cursor: pointer;
+  }
+}
+
+@keyframes toast-in {
+  from { transform: translateY(8px); opacity: 0; }
+  to { transform: none; opacity: 1; }
+}
+
+.busy-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 4500;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, .6);
+}
+
+.busy {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 16px 22px;
+  background: #fff;
+  border-radius: 8px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, .18);
+  font-size: 13px;
+
+  &__spinner {
+    width: 22px;
+    height: 22px;
+    border: 3px solid $accent-light;
+    border-top-color: $accent;
+    border-radius: 50%;
+    animation: spin .8s linear infinite;
+  }
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
 }

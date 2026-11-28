@@ -29,7 +29,16 @@ import {
   DUPLICATE_SHEET,
   ADD_SHEET,
   IMPORT_SHEETS,
-  SET_STATE
+  SET_STATE,
+  SET_CELLS,
+  PATCH_STYLES,
+  SET_BORDERS,
+  CLEAR_RANGE,
+  AUTOFILL,
+  SORT_RANGE,
+  SET_FREEZE,
+  TOGGLE_GRID,
+  MOVE_RANGE
 } from '@/redux/types'
 import type {Action, AppState} from '@/redux/types'
 
@@ -38,7 +47,8 @@ const UNDOABLE = new Set<string>([
   CHANGE_TEXT, CHANGE_TITLE, APPLY_STYLE, TABLE_RESIZE, TABLE_GROW,
   TABLE_DELETE, TABLE_INSERT, SET_COL_TITLE, SET_ROW_TITLE,
   ADD_TABLE, REMOVE_TABLE, MOVE_TABLE, ADD_CHART, REMOVE_CHART, MOVE_CHART,
-  PASTE_RANGE, MERGE_CELLS, UNMERGE_CELLS, RENAME_SHEET, DELETE_SHEET, DUPLICATE_SHEET, ADD_SHEET, IMPORT_SHEETS
+  PASTE_RANGE, MERGE_CELLS, UNMERGE_CELLS, RENAME_SHEET, DELETE_SHEET, DUPLICATE_SHEET, ADD_SHEET, IMPORT_SHEETS,
+  SET_CELLS, PATCH_STYLES, SET_BORDERS, CLEAR_RANGE, AUTOFILL, SORT_RANGE, SET_FREEZE, TOGGLE_GRID, MOVE_RANGE
 ])
 
 const LIMIT = 100
@@ -124,7 +134,14 @@ export function enableUndoRedo(
   s.canRedo = () => future.length > 0
 
   const onKey = (e: KeyboardEvent) => {
-    if (!(e.ctrlKey || e.metaKey)) {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey) {
+      return
+    }
+    // в полях ввода (редактор ячейки, строка формул, диалоги) Ctrl+Z — родной undo текста;
+    // исключение — «приёмник клавиатуры» сетки в режиме Готово
+    const el = e.target as HTMLElement | null
+    if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable) &&
+        el.dataset?.ready !== '1') {
       return
     }
     const k = e.key.toLowerCase()

@@ -25,13 +25,23 @@ import {
   PASTE_RANGE,
   MERGE_CELLS,
   UNMERGE_CELLS,
-  SET_STATE
+  SET_STATE,
+  SET_CELLS,
+  PATCH_STYLES,
+  SET_BORDERS,
+  CLEAR_RANGE,
+  AUTOFILL,
+  SORT_RANGE,
+  SET_FREEZE,
+  TOGGLE_GRID,
+  MOVE_RANGE
 } from '@/redux/types'
 import type {Action, AppState, SheetState} from '@/redux/types'
 import {emptySheet} from '@/redux/initialState'
 import {deleteAxis, insertAxis, mergeRange, moveRange, pasteRange, unmergeRange} from '@/redux/sheetOps'
 import {genId} from '@/redux/actions'
 import {clone} from '@core/utils'
+import {applyBorders, autofill, clearRange, patchStyles, setCells, sortRange} from '@/redux/rangeOps'
 
 /** Применяет изменение только к активному листу (иммутабельно). */
 function updateActiveSheet(
@@ -68,26 +78,24 @@ export function rootReducer(state: AppState, action: Action): AppState {
         [field]: {...s[field], [action.data.id]: action.data.value}
       }))
     }
-    case CHANGE_TEXT:
+    case CHANGE_TEXT: {
+      const {id, value, numFmt} = action.data
       return {
-        ...updateActiveSheet(state, s => ({
-          ...s,
-          dataState: {...s.dataState, [action.data.id]: action.data.value}
-        })),
-        currentText: action.data.value
+        ...updateActiveSheet(state, s => {
+          const next = setCells(s, {[id]: value})
+          return numFmt && !s.stylesState[id]?.numFmt
+            ? patchStyles(next, [id], {numFmt})
+            : next
+        }),
+        currentText: value
       }
+    }
     case CHANGE_STYLES:
       return {...state, currentStyles: action.data}
     case APPLY_STYLE: {
       const {ids, value} = action.data
       return {
-        ...updateActiveSheet(state, s => {
-          const stylesState = {...s.stylesState}
-          ids.forEach(id => {
-            stylesState[id] = {...stylesState[id], ...value}
-          })
-          return {...s, stylesState}
-        }),
+        ...updateActiveSheet(state, s => patchStyles(s, ids, value)),
         currentStyles: {...state.currentStyles, ...value}
       }
     }
@@ -103,11 +111,21 @@ export function rootReducer(state: AppState, action: Action): AppState {
       }))
     }
     case TABLE_DELETE:
-      return updateActiveSheet(state, s =>
-        deleteAxis(s, action.data.axis, action.data.index))
+      return updateActiveSheet(state, s => {
+        let next = s
+        for (let i = 0; i < (action.data.count || 1); i++) {
+          next = deleteAxis(next, action.data.axis, action.data.index)
+        }
+        return next
+      })
     case TABLE_INSERT:
-      return updateActiveSheet(state, s =>
-        insertAxis(s, action.data.axis, action.data.index))
+      return updateActiveSheet(state, s => {
+        let next = s
+        for (let i = 0; i < (action.data.count || 1); i++) {
+          next = insertAxis(next, action.data.axis, action.data.index)
+        }
+        return next
+      })
     case SET_ACTIVE_SHEET: {
       const idx = action.data
       if (idx < 0 || idx >= state.sheets.length) {
@@ -117,11 +135,13 @@ export function rootReducer(state: AppState, action: Action): AppState {
     }
     case ADD_SHEET: {
       const taken = new Set(state.sheets.map(s => s.name.toLowerCase()))
+      // имя приходит из UI на текущем языке («Лист», «Sheet», «Аркуш»)
+      const base = (action.data || 'Лист').replace(/\d+$/, '')
       let n = state.sheets.length + 1
-      while (taken.has(`лист${n}`)) {
+      while (taken.has(`${base}${n}`.toLowerCase())) {
         n++
       }
-      const name = `Лист${n}`
+      const name = `${base}${n}`
       return {
         ...state,
         sheets: [...state.sheets, emptySheet(name)],
@@ -155,7 +175,10 @@ export function rootReducer(state: AppState, action: Action): AppState {
       if (!src) {
         return state
       }
-      const copy: SheetState = {...clone(src), name: `${src.name} (копия)`}
+      const taken = new Set(state.sheets.map(s => s.name.toLowerCase()))
+      let k = 2
+      while (taken.has(`${src.name} (${k})`.toLowerCase())) k++
+      const copy: SheetState = {...clone(src), name: `${src.name} (${k})`}
       const sheets = [
         ...state.sheets.slice(0, idx + 1),
         copy,
@@ -244,6 +267,33 @@ export function rootReducer(state: AppState, action: Action): AppState {
     case SET_STATE:
       // полная замена (undo/redo) — состояние уже валидный снимок
       return action.data
+    case SET_CELLS:
+      return updateActiveSheet(state, s => setCells(s, action.data.cells, action.data.styles))
+    case PATCH_STYLES:
+      return updateActiveSheet(state, s => patchStyles(s, action.data.ids, action.data.patch))
+    case SET_BORDERS:
+      return updateActiveSheet(state, s =>
+        applyBorders(s, action.data.range, action.data.mode, action.data.color))
+    case CLEAR_RANGE:
+      return updateActiveSheet(state, s => {
+        const next = clearRange(s, action.data.range, action.data.what)
+        return action.data.what === 'contents' ? next : unmergeRange(next, action.data.range)
+      })
+    case AUTOFILL:
+      return updateActiveSheet(state, s => autofill(s, action.data.source, action.data.target))
+    case SORT_RANGE:
+      return updateActiveSheet(state, s => sortRange(
+          s, action.data.range, action.data.col, action.data.asc, action.data.header))
+    case SET_FREEZE:
+      return updateActiveSheet(state, s => ({
+        ...s,
+        freeze: action.data.rows || action.data.cols ? {...action.data} : undefined
+      }))
+    case TOGGLE_GRID:
+      return updateActiveSheet(state, s => ({...s, hideGrid: !s.hideGrid}))
+    case MOVE_RANGE:
+      return updateActiveSheet(state, s =>
+        moveRange(s, action.data.range, action.data.dRow, action.data.dCol))
     default:
       return state
   }

@@ -1,0 +1,151 @@
+# Mini Excel
+
+[Русский](README.md) · **English**
+
+A browser spreadsheet that behaves like Excel: a tabbed ribbon, a formula bar with hints,
+170+ functions, number formats, borders, freeze panes, AutoFill, multiple sheets, charts,
+and real `.xlsx` import and export (styles, formats, formulas and merged cells survive
+both ways). The UI is available in Russian, Ukrainian and English. No React or Vue: the
+core is strict TypeScript, the UI runs on a small custom framework, and Vite builds it.
+
+![Demo workbook: table, number formats, chart, status bar](docs/english.png)
+
+## Features
+
+### Works like Excel
+
+- **Ready / Enter / Edit modes.** Select a cell and start typing to replace its contents.
+  `F2` or double-click edits in place, `Esc` cancels, `Enter`/`Tab` commit and move.
+  `Alt+Enter` adds a line break, `Ctrl+Enter` fills the whole selection.
+- **Navigation:** arrows, `Shift`+arrows to extend, `Ctrl`+arrows to jump to the data edge,
+  `Home`, `Ctrl+Home/End`, `PageUp/PageDown`. `Enter` and `Tab` move within the selection.
+- **Selection:** drag with auto-scroll, whole rows or columns from the headers, select all
+  (`Ctrl+A` picks the current region first, then the sheet), `Ctrl+Space`, `Shift+Space`.
+- **Fill handle:** drag in any direction. Continues numeric series, dates, “Item 1 → Item
+  2”, and weekday and month names in three languages. Formulas shift their references.
+  `Ctrl+D` / `Ctrl+R` fill down and right.
+- **Clipboard:** inside the app, formulas (with relative references shifted), styles and
+  merges are kept, and cut moves data. Copying to and from real Excel works both ways
+  (TSV plus formatted HTML).
+- **Rows and columns:** insert and delete several at once, resize with the mouse (all
+  selected lines at once), and **AutoFit** a column by double-clicking its border.
+  Formula references shift (`A5 → A6`, deleted cells become `#REF!`).
+- **Freeze panes:** top row, first column, or at the selection.
+- **Find and replace** (`Ctrl+F` / `Ctrl+H`) in values or formulas, with match case,
+  entire cell and `*` / `?` wildcards.
+- **Sort** A→Z / Z→A on the current region, with header detection.
+- **Status bar** shows average, count, min, max and sum of the selection, plus 50–200 %
+  zoom.
+- **Undo / redo** for every change.
+
+### Ribbon
+
+| Tab | Contents |
+| --- | -------- |
+| **Home** | clipboard and format painter; font, size, bold/italic/underline/strike, font and fill color (Excel theme palette); 9 border modes; horizontal and vertical alignment, wrap text, merge & center; number formats, currency, percent, thousands, ± decimals, custom format; insert and delete cells; AutoSum (sum, average, count, max, min), clear, sort, find, fill |
+| **Insert** | format as table, column, line and pie charts, insert function, today's date |
+| **Data** | sort, find and replace, fill down and right, open and save files |
+| **View** | freeze panes, gridlines, zoom |
+
+### Formulas
+
+- **Excel-style entry:** clicking a cell while typing a formula inserts its reference,
+  dragging inserts a range, and `F4` cycles `A1 → $A$1 → A$1 → $A1`. Function names
+  autocomplete with `Tab`, and a tooltip shows the syntax with the current argument
+  highlighted.
+- **Syntax:** `A1`, `$A$1`, `A1:B10`, whole columns and rows `A:A`, `1:3`, **references to
+  other sheets** `Sheet2!A1` and `'My sheet'!A1:B5`, array constants `{1,2;3,4}`, and both
+  `,` and `;` as separators.
+- **Array math** like Excel 365: `=SUMPRODUCT((B2:B9>100)*C2:C9)` and `=SUM(B2:B5*C2:C5)`.
+- **Errors are values:** `IFERROR`, `IFNA` and `ISERROR` catch them, and `IF`, `IFS`,
+  `CHOOSE` and `SWITCH` evaluate lazily.
+- **Dates are Excel serial numbers,** so `=A1+30` and `=B2-A2` work.
+- **Auto format on entry:** `=TODAY()` gets a date format, and a sum over currency cells
+  gets the currency format.
+- **Memoized evaluation:** a chain of 3,000 dependent formulas computes in milliseconds.
+
+There are **171 functions in 8 categories**, each with a description in three languages:
+math (`SUMIF(S)`, `SUMPRODUCT`, `SUBTOTAL`, `ROUND*`, …), statistical (`AVERAGEIF(S)`,
+`COUNTIF(S)`, `MIN/MAXIFS`, `MEDIAN`, `STDEV`, `RANK`, `PERCENTILE`, …), logical (`IF`, `IFS`,
+`IFERROR`, `SWITCH`, …), text (`TEXT`, `TEXTJOIN`, `SEARCH`, `SUBSTITUTE`, `TEXTBEFORE`, …),
+date and time (`EDATE`, `EOMONTH`, `DATEDIF`, `NETWORKDAYS`, `WORKDAY`, …), lookup
+(`VLOOKUP`, `XLOOKUP`, `INDEX`, `MATCH`, `OFFSET`, `INDIRECT`, `UNIQUE`, `SORT`, `FILTER`, …),
+information (`ISBLANK`, `ISNUMBER`, `ISERROR`, …) and financial (`PMT`, `FV`, `PV`, `NPV`, `IRR`, …).
+
+![Insert function dialog](docs/formula-panel.png)
+
+### Number formats
+
+Excel format codes are supported: `#,##0.00`, `0.0%`, `#,##0.00 "₽"`, `0.00E+00`,
+`dd.mm.yyyy hh:mm`, `d mmmm yyyy`, `h:mm AM/PM`, `[h]:mm`, the
+`positive;negative;zero;text` sections, `[Red]` colors, `#,##0,"K"` scaling, `[$$-409]`
+currencies and `@` text. Separators, month and day names, and the default currency follow
+the selected language.
+
+### Import and export
+
+![A workbook saved by Microsoft Excel opened with styles and formats](docs/import.png)
+
+- **`.xlsx` / `.xlsm`** open through ExcelJS with values, formulas (including shared
+  formulas and cross-sheet references), fonts, colors (including **theme colors with tints**
+  and indexed colors), fills, alignment, wrapping, borders, **number formats**, dates,
+  column widths, row heights, merges and **freeze panes**.
+- **Formulas are verified:** after import, the workbook is recalculated and compared with
+  the results Excel cached in the file. A formula that computes differently, or that uses
+  an unsupported function, is replaced by the cached value, and you get a warning.
+- `.xls` and `.ods` are read with SheetJS, which is also the fallback for unusual `.xlsx`
+  files.
+- **CSV** import detects the delimiter, handles UTF-8 and windows-1251 and decimal commas,
+  and blocks CSV injection.
+- **`.xlsx` export** keeps formulas live (newer functions get the `_xlfn.` prefix so Excel
+  recognizes them), writes typed values, styles, formats, sizes, merges and frozen panes,
+  and bakes table-object styling into cell styles. Exported files were verified by opening
+  them in Microsoft Excel.
+- **CSV export** of the current sheet writes displayed values, with a BOM and a
+  locale-aware delimiter.
+
+### Languages
+
+The UI, dialogs, hints, function descriptions, logical values, date month names,
+currency and number separators are available in **Russian, Ukrainian and English**. Pick
+a language in the header or on the home page; the choice is remembered, and the browser
+language is used by default.
+
+### Storage and performance
+
+- Documents are stored in **IndexedDB**, so there is no 5 MB localStorage limit. Documents
+  from older versions are migrated automatically.
+- **Virtual scrolling** of rows and columns keeps only visible cells in the DOM. A
+  30,000-row file opens in about 1.5 s. The import limit is 50,000 rows × 500 columns.
+- ExcelJS, SheetJS and JSZip are loaded lazily, only when a file is opened or saved.
+
+![Home page](docs/dashboard.png)
+
+## Getting started
+
+You need [pnpm](https://pnpm.io/); its version is pinned in `packageManager`.
+
+```bash
+pnpm install
+pnpm dev          # http://localhost:3000
+pnpm build
+pnpm typecheck
+pnpm test
+```
+
+On the home page, **Demo workbook** creates a sample that shows the features.
+
+## Tests
+
+The project has 122 Vitest tests. They cover the formula engine, number formats,
+`.xlsx` round trips, a fixture saved by real Excel, CSV, theme colors, sheet operations,
+AutoFill and sorting, undo/redo, charts, and translation completeness.
+
+## Limitations
+
+- Dynamic arrays do not spill into neighboring cells. `UNIQUE`, `SORT` and `FILTER` show
+  their first value and are useful inside other functions.
+- Named ranges, conditional formatting, data validation, comments and AutoFilter are not
+  supported.
+- Charts are not imported from `.xlsx` and are not exported.
+- Inserting or deleting rows does not rewrite references to that sheet from other sheets.

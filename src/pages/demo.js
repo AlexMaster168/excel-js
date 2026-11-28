@@ -1,0 +1,104 @@
+// Демо-книга: показывает форматы, формулы, ссылки между листами, таблицу-объект,
+// график, объединения, закрепление и рамки. Тексты — на текущем языке.
+
+import {emptySheet} from '@/redux/initialState'
+import {presetFormat} from '@core/format/numfmt'
+import {t} from '@/i18n'
+
+export function demoDocument() {
+  const money = presetFormat('currency')
+  const sales = emptySheet(t('demo.sheetSales'))
+  const d = sales.dataState
+  const s = sales.stylesState
+  d['0:0'] = t('demo.title')
+  sales.merges.push({r1: 0, c1: 0, r2: 0, c2: 6})
+  s['0:0'] = {fontWeight: 'bold', fontSize: '16pt', textAlign: 'center', verticalAlign: 'middle', color: '#1F4E79'}
+  sales.rowState[0] = 34
+  const head = [t('demo.product'), t('demo.category'), t('demo.price'), t('demo.qty'), t('demo.sum'), t('demo.date'), t('demo.share')]
+  head.forEach((h, c) => { d[`1:${c}`] = h })
+  const rows = [
+    [t('demo.p1'), t('demo.c1'), 1290, 14, '05.01.2025'],
+    [t('demo.p2'), t('demo.c1'), 890, 31, '12.01.2025'],
+    [t('demo.p3'), t('demo.c2'), 4590, 6, '19.01.2025'],
+    [t('demo.p4'), t('demo.c2'), 2390, 11, '26.01.2025'],
+    [t('demo.p5'), t('demo.c3'), 349, 58, '02.02.2025'],
+    [t('demo.p6'), t('demo.c3'), 199, 75, '09.02.2025']
+  ]
+  rows.forEach((row, i) => {
+    const r = i + 2
+    const n = r + 1
+    d[`${r}:0`] = row[0]
+    d[`${r}:1`] = row[1]
+    d[`${r}:2`] = String(row[2])
+    d[`${r}:3`] = String(row[3])
+    d[`${r}:4`] = `=C${n}*D${n}`
+    d[`${r}:5`] = row[4]
+    d[`${r}:6`] = `=E${n}/$E$9`
+    s[`${r}:2`] = {numFmt: money}
+    s[`${r}:4`] = {numFmt: money}
+    s[`${r}:5`] = {numFmt: 'dd.mm.yyyy'}
+    s[`${r}:6`] = {numFmt: '0.0%'}
+  })
+  d['8:0'] = t('demo.total')
+  d['8:3'] = '=SUM(D3:D8)'
+  d['8:4'] = '=SUM(E3:E8)'
+  d['8:6'] = '=SUM(G3:G8)'
+  const top = {style: 'medium', color: '#1F4E79'}
+  for (let c = 0; c <= 6; c++) s[`8:${c}`] = {...s[`8:${c}`], fontWeight: 'bold', border: {top}, backgroundColor: '#DDEBF7'}
+  s['8:4'] = {...s['8:4'], numFmt: money}
+  s['8:6'] = {...s['8:6'], numFmt: '0%'}
+  sales.tables.push({id: 'demo-table', name: t('demo.tableName'), range: {r1: 1, c1: 0, r2: 7, c2: 6}})
+  sales.charts.push({id: 'demo-chart', type: 'bar', title: t('demo.chartTitle'), range: {r1: 2, c1: 0, r2: 7, c2: 0}, x: 870, y: 50})
+  sales.colState = {0: 170, 1: 120, 2: 110, 3: 80, 4: 120, 5: 100, 6: 80}
+  sales.freeze = {rows: 2, cols: 0}
+  // график строится по столбцам A и E: подпись + число
+  sales.charts[0].range = {r1: 2, c1: 0, r2: 7, c2: 4}
+
+  const sum = emptySheet(t('demo.sheetSummary'))
+  const q = `'${sales.name.replace(/'/g, "''")}'`
+  const sd = sum.dataState
+  const ss = sum.stylesState
+  sd['0:0'] = t('demo.byCategory')
+  ss['0:0'] = {fontWeight: 'bold', fontSize: '13pt'}
+  sd['1:0'] = t('demo.category')
+  sd['1:1'] = t('demo.sum')
+  sd['1:2'] = t('demo.count')
+  ;[t('demo.c1'), t('demo.c2'), t('demo.c3')].forEach((cat, i) => {
+    const r = i + 2
+    sd[`${r}:0`] = cat
+    sd[`${r}:1`] = `=SUMIF(${q}!B3:B8,A${r + 1},${q}!E3:E8)`
+    sd[`${r}:2`] = `=COUNTIF(${q}!B3:B8,A${r + 1})`
+    ss[`${r}:1`] = {numFmt: money}
+  })
+  for (let c = 0; c <= 2; c++) ss[`1:${c}`] = {fontWeight: 'bold', backgroundColor: '#1F4E79', color: '#FFFFFF'}
+  sd['6:0'] = t('demo.best')
+  sd['6:1'] = `=INDEX(${q}!A3:A8,MATCH(MAX(${q}!E3:E8),${q}!E3:E8,0))`
+  sd['7:0'] = t('demo.avgPrice')
+  sd['7:1'] = `=AVERAGE(${q}!C3:C8)`
+  ss['7:1'] = {numFmt: money}
+  sd['8:0'] = t('demo.lookup')
+  sd['8:1'] = `=XLOOKUP("${t('demo.p3')}",${q}!A3:A8,${q}!D3:D8,"—")`
+  sd['9:0'] = t('demo.days')
+  sd['9:1'] = `=MAX(${q}!F3:F8)-MIN(${q}!F3:F8)`
+  sd['10:0'] = t('demo.today')
+  sd['10:1'] = '=TODAY()'
+  ss['10:1'] = {numFmt: 'dd.mm.yyyy'}
+  sd['11:0'] = t('demo.check')
+  sd['11:1'] = `=IF(${q}!E9>100000,"${t('demo.planOk')}","${t('demo.planNo')}")`
+  sum.colState = {0: 220, 1: 150, 2: 90}
+  for (let r = 2; r <= 4; r++) {
+    for (let c = 0; c <= 2; c++) {
+      ss[`${r}:${c}`] = {...ss[`${r}:${c}`], border: {bottom: {style: 'thin', color: '#BDD7EE'}}}
+    }
+  }
+  sum.charts.push({id: 'demo-pie', type: 'pie', title: t('demo.pieTitle'), range: {r1: 2, c1: 0, r2: 4, c2: 1}, x: 520, y: 30})
+
+  return {
+    title: t('demo.docTitle'),
+    openedDate: new Date().toJSON(),
+    currentText: '',
+    currentStyles: {},
+    activeSheet: 0,
+    sheets: [sales, sum]
+  }
+}

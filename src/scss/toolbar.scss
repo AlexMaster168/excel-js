@@ -1,25 +1,227 @@
-@import "variables";
-@import "mixins";
+@use "variables" as *;
+@use "mixins" as *;
 
 .excel__toolbar {
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: $header-height;
-  height: $toolbar-height;
-  border-top: 1px solid $border-color;
+  flex: none;
+  background: #fafafa;
   border-bottom: 1px solid $border-color;
-  padding: 7px 10px;
-  display: flex;
+  user-select: none;
 
-  .button {
-    @include button(green);
+  .rb-tabs {
+    display: flex;
+    height: $tabs-height;
+    padding: 0 6px;
+    background: $accent;
   }
 
-  .toolbar-sep {
+  .rb-tab {
+    padding: 0 14px;
+    border: none;
+    border-radius: 4px 4px 0 0;
+    background: transparent;
+    color: #fff;
+    cursor: pointer;
+
+    &:hover {
+      background: rgba(255, 255, 255, .15);
+    }
+
+    &.active {
+      background: #fafafa;
+      color: $accent-dark;
+      font-weight: 600;
+    }
+  }
+
+  .rb-body {
+    display: flex;
+    align-items: stretch;
+    height: $ribbon-height;
+    padding: 4px 4px 0;
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+
+  .rb-group {
+    display: flex;
+    flex-direction: column;
+    flex: none;
+    padding: 0 8px;
+    border-right: 1px solid #e3e3e3;
+
+    &__body {
+      display: flex;
+      flex: 1;
+      flex-direction: column;
+      justify-content: center;
+      gap: 3px;
+
+      &:has(> .rb-big),
+      &:has(> .rb-col) {
+        flex-direction: row;
+        align-items: center;
+        gap: 4px;
+      }
+    }
+
+    &__title {
+      padding: 2px 0 3px;
+      text-align: center;
+      color: $muted;
+      font-size: 11px;
+      white-space: nowrap;
+    }
+  }
+
+  .rb-row {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .rb-col {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+
+    .rb-btn {
+      justify-content: flex-start;
+      height: 22px;
+    }
+  }
+
+  .rb-sep {
     width: 1px;
-    align-self: stretch;
-    margin: 2px 8px;
-    background: $border-color;
+    height: 20px;
+    margin: 0 3px;
+    background: #ddd;
+  }
+
+  .rb-btn {
+    @include flat-button;
+
+    .rb-label {
+      font-size: 11px;
+      white-space: nowrap;
+    }
+  }
+
+  .rb-big {
+    flex-direction: column;
+    height: 58px;
+    min-width: 46px;
+    padding: 2px 6px;
+
+    i {
+      font-size: 26px;
+      color: $accent-dark;
+    }
+  }
+
+  .rb-text {
+    font-size: 11px;
+    font-weight: 600;
+  }
+
+  .rb-color {
+    position: relative;
+    padding-bottom: 4px;
+
+    .rb-swatch {
+      position: absolute;
+      left: 5px;
+      right: 5px;
+      bottom: 2px;
+      height: 4px;
+    }
+  }
+
+  .rb-select {
+    height: 24px;
+    padding: 0 4px;
+    border: 1px solid #c8c8c8;
+    border-radius: 3px;
+    background: #fff;
+    font: inherit;
+  }
+
+  .rb-font {
+    width: 132px;
+  }
+
+  .rb-size {
+    width: 52px;
+  }
+
+  .rb-numfmt {
+    width: 150px;
+  }
+}
+
+.color-picker {
+  position: fixed;
+  z-index: 3000;
+  padding: 8px;
+  background: #fff;
+  border: 1px solid $border-color;
+  border-radius: 6px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, .18);
+
+  .cp-none {
+    width: 100%;
+    margin-bottom: 6px;
+    padding: 4px;
+    border: 1px solid #ddd;
+    background: #fff;
+    cursor: pointer;
+
+    &:hover {
+      background: #f0f0f0;
+    }
+  }
+
+  .cp-title {
+    margin: 4px 0 3px;
+    color: $muted;
+    font-size: 11px;
+  }
+
+  .cp-row {
+    display: flex;
+    gap: 3px;
+    margin-bottom: 2px;
+  }
+
+  .cp-tints .cp-row {
+    gap: 3px;
+    margin-bottom: 0;
+  }
+
+  .cp-swatch {
+    width: 18px;
+    height: 18px;
+    border: 1px solid rgba(0, 0, 0, .15);
+    cursor: pointer;
+
+    &:hover {
+      outline: 2px solid #f0a30a;
+      outline-offset: -1px;
+    }
+  }
+
+  .cp-custom {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 6px;
+    cursor: pointer;
+
+    input {
+      width: 36px;
+      height: 22px;
+      border: none;
+      background: none;
+    }
   }
 }

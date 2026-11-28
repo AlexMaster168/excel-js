@@ -1,7 +1,7 @@
 {
-  "name": "excel-course",
-  "version": "2.0.0",
-  "description": "Mini Excel on JavaScript + TypeScript",
+  "name": "excel-js",
+  "version": "3.0.0",
+  "description": "Excel-like spreadsheet in the browser: formulas, formats, xlsx import/export, i18n (ru/uk/en)",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -13,13 +13,15 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/vladilenm/excel-course.git"
+    "url": "git+https://github.com/AlexMaster168/excel-js.git"
   },
   "keywords": [
-    "js",
-    "typescript",
     "excel",
-    "vite"
+    "spreadsheet",
+    "xlsx",
+    "typescript",
+    "vite",
+    "i18n"
   ],
   "author": "Vladilen Minin <vladilen.minin@gmail.com>",
   "license": "ISC",
@@ -34,6 +36,8 @@
     "vitest": "^4.1.7"
   },
   "dependencies": {
+    "exceljs": "4.4.0",
+    "jszip": "3.10.1",
     "normalize.css": "^8.0.1",
     "xlsx-js-style": "^1.2.0"
   },

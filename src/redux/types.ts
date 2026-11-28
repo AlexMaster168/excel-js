@@ -26,16 +26,51 @@ export const PASTE_RANGE = 'PASTE_RANGE'
 export const MERGE_CELLS = 'MERGE_CELLS'
 export const UNMERGE_CELLS = 'UNMERGE_CELLS'
 export const SET_STATE = 'SET_STATE'
+export const SET_CELLS = 'SET_CELLS'
+export const PATCH_STYLES = 'PATCH_STYLES'
+export const SET_BORDERS = 'SET_BORDERS'
+export const CLEAR_RANGE = 'CLEAR_RANGE'
+export const AUTOFILL = 'AUTOFILL'
+export const SORT_RANGE = 'SORT_RANGE'
+export const SET_FREEZE = 'SET_FREEZE'
+export const TOGGLE_GRID = 'TOGGLE_GRID'
+export const MOVE_RANGE = 'MOVE_RANGE'
 
-/** Инлайновые стили ячейки. */
+export type BorderStyle = 'thin' | 'medium' | 'thick' | 'dashed' | 'dotted' | 'double'
+
+/** Одна сторона рамки ячейки. */
+export interface BorderSide {
+  style: BorderStyle
+  color: string
+}
+
+export interface CellBorder {
+  top?: BorderSide
+  right?: BorderSide
+  bottom?: BorderSide
+  left?: BorderSide
+}
+
+/** Стили ячейки (CSS-подобные значения + формат числа и рамки). */
 export interface CellStyles {
+  /** left | center | right | justify; не задано — «по значению», как в Excel. */
   textAlign?: string
+  /** top | middle | bottom (по умолчанию bottom). */
+  verticalAlign?: string
   fontWeight?: string
+  /** none | underline | line-through | underline line-through */
   textDecoration?: string
   fontStyle?: string
   color?: string
   backgroundColor?: string
+  /** Размер шрифта в пунктах ("11pt"); старые документы — в px. */
   fontSize?: string
+  fontFamily?: string
+  /** Перенос текста по словам. */
+  wrap?: boolean
+  /** Код формата числа Excel ("#,##0.00", "dd.mm.yyyy", "0%"). */
+  numFmt?: string
+  border?: CellBorder
 }
 
 /** Идентификатор ячейки в формате "row:col" (например "2:3"). */
@@ -83,6 +118,13 @@ export interface SheetState {
   charts: ChartObject[]
   /** Объединённые ячейки: левая-верхняя — главная, остальные скрыты. */
   merges: CellRange[]
+  /** Закреплённые области: число строк сверху и столбцов слева. */
+  freeze?: {rows: number; cols: number}
+  /** Ширина столбца и высота строки по умолчанию (px), из импортированного файла. */
+  defaultColWidth?: number
+  defaultRowHeight?: number
+  /** Скрыть линии сетки. */
+  hideGrid?: boolean
 }
 
 /** Документ: несколько листов + общие поля. */
@@ -106,6 +148,8 @@ export interface ResizeData {
 export interface ChangeTextData {
   id: CellId
   value: string
+  /** Автоформат, назначаемый при вводе (дата для TODAY(), ₽ для суммы рублей). */
+  numFmt?: string
 }
 
 export interface ApplyStyleData {
@@ -118,10 +162,12 @@ export interface GrowData {
   count: number
 }
 
-/** Удаление/вставка строки или столбца по индексу (0-based). */
+/** Удаление/вставка строк или столбцов начиная с индекса (0-based). */
 export interface AxisIndexData {
   axis: 'row' | 'col'
   index: number
+  /** Сколько линий (по умолчанию 1). */
+  count?: number
 }
 
 export interface SetTitleData {
@@ -173,6 +219,45 @@ export interface PasteRangeData {
   merges?: CellRange[]
 }
 
+export interface SetCellsData {
+  cells: Record<CellId, string | null>
+  styles?: Record<CellId, CellStyles | null>
+}
+
+export interface PatchStylesData {
+  ids: CellId[]
+  patch: CellStyles
+}
+
+export interface SetBordersData {
+  range: CellRange
+  mode: 'all' | 'outer' | 'inner' | 'none' | 'top' | 'bottom' | 'left' | 'right' | 'thickOuter'
+  color?: string
+}
+
+export interface ClearRangeData {
+  range: CellRange
+  what: 'contents' | 'formats' | 'all'
+}
+
+export interface AutofillData {
+  source: CellRange
+  target: CellRange
+}
+
+export interface SortRangeData {
+  range: CellRange
+  col: number
+  asc: boolean
+  header: boolean
+}
+
+export interface MoveRangeData {
+  range: CellRange
+  dRow: number
+  dCol: number
+}
+
 // --- Discriminated union всех экшенов ---
 
 export type Action =
@@ -186,7 +271,7 @@ export type Action =
   | {type: typeof TABLE_DELETE; data: AxisIndexData}
   | {type: typeof TABLE_INSERT; data: AxisIndexData}
   | {type: typeof SET_ACTIVE_SHEET; data: number}
-  | {type: typeof ADD_SHEET}
+  | {type: typeof ADD_SHEET; data?: string}
   | {type: typeof RENAME_SHEET; data: RenameSheetData}
   | {type: typeof DELETE_SHEET; data: number}
   | {type: typeof DUPLICATE_SHEET; data: number}
@@ -203,3 +288,12 @@ export type Action =
   | {type: typeof MERGE_CELLS; data: CellRange}
   | {type: typeof UNMERGE_CELLS; data: CellRange}
   | {type: typeof SET_STATE; data: AppState}
+  | {type: typeof SET_CELLS; data: SetCellsData}
+  | {type: typeof PATCH_STYLES; data: PatchStylesData}
+  | {type: typeof SET_BORDERS; data: SetBordersData}
+  | {type: typeof CLEAR_RANGE; data: ClearRangeData}
+  | {type: typeof AUTOFILL; data: AutofillData}
+  | {type: typeof SORT_RANGE; data: SortRangeData}
+  | {type: typeof SET_FREEZE; data: {rows: number; cols: number}}
+  | {type: typeof TOGGLE_GRID}
+  | {type: typeof MOVE_RANGE; data: MoveRangeData}
