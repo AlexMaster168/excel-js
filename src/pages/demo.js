@@ -3,6 +3,8 @@
 
 import {emptySheet} from '@/redux/initialState'
 import {presetFormat} from '@core/format/numfmt'
+import {SheetDisplay} from '@core/format/display'
+import {buildPivot, pivotOutput} from '@core/pivot'
 import {t} from '@/i18n'
 
 export function demoDocument() {
@@ -139,13 +141,58 @@ export function demoDocument() {
   }
   sum.charts.push({id: 'demo-pie', type: 'pie', title: t('demo.pieTitle'), range: {r1: 2, c1: 0, r2: 4, c2: 1}, x: 600, y: 30})
 
+  // динамика по месяцам со спарклайнами (линия и столбцы)
+  d['16:0'] = t('demo.monthly')
+  s['16:0'] = {fontWeight: 'bold', fontSize: '12pt'}
+  const months = [1, 2, 3, 4, 5, 6].map(m => t('filter.month.' + m).slice(0, 3))
+  ;[t('demo.category'), ...months, t('demo.trend'), t('demo.bars')].forEach((h, c) => {
+    d[`17:${c}`] = h
+    s[`17:${c}`] = {fontWeight: 'bold', backgroundColor: '#1F4E79', color: '#FFFFFF'}
+  })
+  const series = [
+    [t('demo.c1'), [7200, 6800, 8100, 7600, 8900, 9400]],
+    [t('demo.c2'), [9100, 8700, 8200, 9900, 8600, 9100]],
+    [t('demo.c3'), [5100, 5600, 5300, 6200, 6600, 6400]]
+  ]
+  series.forEach(([cat, vals], i) => {
+    const r = 18 + i
+    d[`${r}:0`] = cat
+    vals.forEach((v, j) => {
+      d[`${r}:${j + 1}`] = String(v)
+      s[`${r}:${j + 1}`] = {numFmt: '#,##0'}
+    })
+  })
+  sales.sparklines = [
+    {id: 'demo-spk1', type: 'line', location: {r1: 18, c1: 7, r2: 20, c2: 7}, source: {range: {r1: 18, c1: 1, r2: 20, c2: 6}}, color: '#376092', negativeColor: '#D00000', markers: true, highLow: true},
+    {id: 'demo-spk2', type: 'column', location: {r1: 18, c1: 8, r2: 20, c2: 8}, source: {range: {r1: 18, c1: 1, r2: 20, c2: 6}}, color: '#4472C4', negativeColor: '#D00000', highLow: true}
+  ]
+  sales.colState = {...sales.colState, 7: 130, 8: 130}
+
+  // сводная таблица по таблице продаж — на отдельном листе
+  const pv = emptySheet(t('demo.sheetPivot'))
+  const pivot = {
+    id: 'demo-pivot', name: t('demo.pivotName'),
+    source: {sheet: sales.name, range: {r1: 1, c1: 0, r2: 7, c2: 6}}, at: {r: 2, c: 0},
+    rows: [1, 0], cols: [], values: [{field: 4, agg: 'sum'}, {field: 3, agg: 'sum'}]
+  }
+  const disp = new SheetDisplay([sales])
+  const grid = buildPivot(pivot, (r, c) => disp.cell(0, r, c), {
+    total: t('pivot.total'), grand: t('pivot.grand'), blank: t('pivot.blank'), values: t('pivot.valuesCaption'),
+    caption: (agg, field) => t('pivot.agg.' + agg, {field})
+  })
+  const out = pivotOutput(grid, pivot.at, vi => (vi === 0 ? money : undefined))
+  pv.dataState = {'0:0': t('demo.pivotTitle'), ...out.cells}
+  pv.stylesState = {'0:0': {fontWeight: 'bold', fontSize: '13pt'}, ...out.styles}
+  pv.pivots = [{...pivot, area: out.area}]
+  pv.colState = {0: 150, 1: 140, 2: 210, 3: 210}
+
   return {
     title: t('demo.docTitle'),
     openedDate: new Date().toJSON(),
     currentText: '',
     currentStyles: {},
     activeSheet: 0,
-    sheets: [sales, sum],
+    sheets: [sales, sum, pv],
     names: [
       {name: t('demo.nameRevenue'), ref: `${q}!$E$3:$E$8`},
       {name: t('demo.nameMarkup'), ref: 'LAMBDA(x,x*1.2)'}

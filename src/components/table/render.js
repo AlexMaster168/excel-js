@@ -134,6 +134,8 @@ function cellHtml(ctx, r, c, stickyLeft) {
     deco += `<div class="cf-bar${b.negative ? ' neg' : ''}" style="left:calc(2px + (100% - 4px) * ${b.from.toFixed(4)});width:calc((100% - 4px) * ${(b.to - b.from).toFixed(4)});background:${grad}"></div>`
     if (b.axis !== undefined) deco += `<div class="cf-axis" style="left:calc(2px + (100% - 4px) * ${b.axis.toFixed(4)})"></div>`
   }
+  const spark = ctx.sparks && ctx.sparks.get(id)
+  if (spark) deco += `<div class="spark">${spark}</div>`
   let text = escapeHtml(disp.text)
   if (cf && cf.icon) {
     cls += ' has-icon'
@@ -195,20 +197,21 @@ function headerRowHtml(ctx) {
   return out + '</div>'
 }
 
-const CHART_KEYS = {bar: 'chart.bar', line: 'chart.line', pie: 'chart.pie'}
+export const CHART_KEYS = {bar: 'chart.bar', line: 'chart.line', area: 'chart.area', scatter: 'chart.scatter', pie: 'chart.pie', doughnut: 'chart.doughnut'}
 
 function overlayHtml(ctx) {
   const {sheet, geo, display, sheetIndex} = ctx
   const read = (r, c) => display.cell(sheetIndex, r, c)
   const charts = (sheet.charts || []).map((chart, i) => {
     const data = chartDataFromRange(sheet, chart.range, read)
-    const svg = renderChartSvg(chart.type, data)
+    const svg = renderChartSvg(chart.type, data, {secondary: chart.secondary, empty: t('chart.empty')})
     const left = typeof chart.x === 'number' ? chart.x : 60 + (i % 2) * 350
     const top = typeof chart.y === 'number' ? chart.y : 60 + Math.floor(i / 2) * 250
     const label = chart.title || t(CHART_KEYS[chart.type] || 'chart.bar')
     return `<div class="chart-card" data-chart="${chart.id}" style="left:${left}px;top:${top}px">` +
       `<div class="chart-card__head" data-chart-head="${chart.id}">` +
       `<span class="chart-card__title" title="${escapeHtml(label)}">${escapeHtml(label)}</span>` +
+      `<span class="chart-card__menu" data-action="chart-menu" data-chart="${chart.id}" title="${escapeHtml(t('chart.menu'))}"><i class="material-icons">more_vert</i></span>` +
       `<span class="chart-card__close" data-action="remove-chart" data-chart="${chart.id}" title="${escapeHtml(t('chart.remove'))}">&times;</span>` +
       `</div><div class="chart-card__body">${svg}</div></div>`
   }).join('')

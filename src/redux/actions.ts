@@ -40,12 +40,21 @@ import {
   SET_VALIDATION,
   ADD_COND_FORMAT,
   CLEAR_COND_FORMATS,
+  SET_COND_FORMATS,
+  SET_SPARKLINES,
+  UPSERT_PIVOT,
+  REMOVE_PIVOT,
+  UPDATE_CHART,
   SET_AUTOFILTER,
   APPLY_FILTER,
   HIDE_LINES
 } from '@/redux/types'
 import type {
   Action,
+  ChartObject,
+  ConditionalFormat,
+  SparklineGroup,
+  PivotTable,
   AddChartData,
   AddTableData,
   AppState,
@@ -166,6 +175,32 @@ export function addChart(data: AddChartData): Action {
 
 export function removeChart(id: string): Action {
   return {type: REMOVE_CHART, data: id}
+}
+
+export function updateChart(id: string, patch: Partial<Omit<ChartObject, 'id'>>): Action {
+  return {type: UPDATE_CHART, data: {id, patch}}
+}
+
+/** Создать или обновить сводную: вывод пишется в ячейки листа sheet. */
+export function upsertPivot(
+    sheet: number, pivot: PivotTable, cells: Record<string, string>, styles: Record<string, CellStyles>,
+    widths?: Record<number, number>
+): Action {
+  return {type: UPSERT_PIVOT, data: {sheet, pivot, cells, styles, widths}}
+}
+
+export function removePivot(sheet: number, id: string): Action {
+  return {type: REMOVE_PIVOT, data: {sheet, id}}
+}
+
+/** Все спарклайны активного листа. */
+export function setSparklines(list: SparklineGroup[]): Action {
+  return {type: SET_SPARKLINES, data: list}
+}
+
+/** Весь список правил условного форматирования листа («Управление правилами»). */
+export function setCondFormats(list: ConditionalFormat[]): Action {
+  return {type: SET_COND_FORMATS, data: list}
 }
 
 export function moveChart(data: MoveChartData): Action {

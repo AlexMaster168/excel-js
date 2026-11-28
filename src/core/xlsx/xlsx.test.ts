@@ -243,6 +243,51 @@ describe('xlsx: функции Excel туда и обратно', () => {
     expect([d.cell(0, 1, 3).text, d.cell(0, 0, 4).text, d.cell(0, 0, 5).text, d.cell(0, 1, 6).text]).toEqual(['2', '6', '180', '30'])
   })
 
+  it('графики новых типов и вспомогательная ось, фильтры (первые 10, среднее, даты, цвет), спарклайны, сводная', async () => {
+    const s = sheetWith({
+      '0:0': 'Месяц', '0:1': 'Выручка', '0:2': 'Маржа', '0:3': 'Дата', '0:4': 'Регион',
+      '1:0': 'Янв', '1:1': '100', '1:2': '-5', '1:3': '05.01.2025', '1:4': 'Север',
+      '2:0': 'Фев', '2:1': '300', '2:2': '12', '2:3': '10.02.2025', '2:4': 'Юг',
+      '3:0': 'Мар', '3:1': '200', '3:2': '8', '3:3': '15.03.2024', '3:4': 'Север'
+    }, 'Данные')
+    s.stylesState = {'1:3': {numFmt: 'dd.mm.yyyy'}, '2:3': {numFmt: 'dd.mm.yyyy'}, '3:3': {numFmt: 'dd.mm.yyyy'}, '2:0': {backgroundColor: '#FFFF00'}}
+    s.charts = [
+      {id: 'a', type: 'bar', title: 'Комбо', range: {r1: 0, c1: 0, r2: 3, c2: 2}, x: 600, y: 30, secondary: [1]},
+      {id: 'b', type: 'area', title: 'Области', range: {r1: 0, c1: 0, r2: 3, c2: 1}, x: 600, y: 300},
+      {id: 'c', type: 'doughnut', title: 'Кольцо', range: {r1: 0, c1: 0, r2: 3, c2: 1}, x: 950, y: 30},
+      {id: 'd', type: 'scatter', title: 'Точки', range: {r1: 0, c1: 1, r2: 3, c2: 2}, x: 950, y: 300}
+    ]
+    s.autoFilter = {range: {r1: 0, c1: 0, r2: 3, c2: 4}, columns: {
+      0: {color: {kind: 'fill', color: '#FFFF00'}},
+      1: {top10: {top: true, percent: false, count: 2}},
+      2: {dynamic: 'aboveAverage'},
+      3: {dates: [{y: 2025}, {y: 2024, m: 3, d: 15}]},
+      4: {values: ['Юг']}
+    }}
+    s.sparklines = [{id: 'sp', type: 'column', location: {r1: 1, c1: 6, r2: 3, c2: 6}, source: {range: {r1: 1, c1: 1, r2: 3, c2: 2}}, color: '#4472C4', negativeColor: '#D00000', highLow: true}]
+    const pv = sheetWith({}, 'Сводная')
+    const pivot = {
+      id: 'p1', name: 'Сводная1', source: {sheet: 'Данные', range: {r1: 0, c1: 0, r2: 3, c2: 4}}, at: {r: 2, c: 0},
+      rows: [4], cols: [], values: [{field: 1, agg: 'sum' as const}, {field: 2, agg: 'average' as const}],
+      area: {r1: 2, c1: 0, r2: 6, c2: 2}
+    }
+    pv.pivots = [pivot]
+    pv.dataState = {'2:1': 'Значения', '3:0': 'Регион', '3:1': 'Сумма по полю Выручка', '3:2': 'Среднее по полю Маржа', '4:0': 'Север', '4:1': '300', '4:2': '1.5', '5:0': 'Юг', '5:1': '300', '5:2': '12', '6:0': 'Общий итог', '6:1': '600', '6:2': '5'}
+    const buf = await exportXlsxBuffer(doc(s, pv))
+    if (process.env.DUMP_XLSX2) {
+      const {writeFileSync} = await import('node:fs')
+      writeFileSync(process.env.DUMP_XLSX2, new Uint8Array(buf))
+    }
+    const res = await parseSpreadsheetFile(new File([buf], 'book.xlsx'))
+    const t = res.sheets[0]
+    expect(t.charts.map(c => [c.type, c.secondary ?? null])).toEqual([['bar', [1]], ['area', null], ['doughnut', null], ['scatter', null]])
+    expect(t.autoFilter!.columns).toEqual(s.autoFilter.columns)
+    expect(t.sparklines).toEqual([{...s.sparklines[0], id: 'spk0'}])
+    const p = res.sheets[1].pivots![0]
+    expect({...p, id: 'p1'}).toEqual(pivot)
+    expect(res.sheets[1].dataState['6:1']).toBe('600')
+  })
+
   it('значки, отрицательные гистограммы, условия фильтра, LET/LAMBDA и именованная лямбда', async () => {
     const s = sheetWith({
       '0:0': 'Товар', '0:1': 'Δ',

@@ -4,7 +4,7 @@
 import {emptySheet} from '@/redux/initialState'
 import {defaultCols, defaultRows} from '@/constants'
 import type {
-  CFRule, CFStyle, CellRange, ColumnFilter, CellStyles, ChartObject, CompareOperator, DataValidation, NamedRange, SheetState
+  CFRule, CFStyle, CellRange, ColumnFilter, PivotTable, SparklineGroup, CellStyles, ChartObject, CompareOperator, DataValidation, NamedRange, SheetState
 } from '@/redux/types'
 import {createEvaluator, mayReturnArray} from '@core/formula/evaluator'
 import {parseFormula} from '@core/formula/parser'
@@ -19,7 +19,8 @@ import {fromExcelStyle} from '@core/xlsx/styles'
 import type {DefaultFont, XStyle} from '@core/xlsx/styles'
 import {parseThemeColors, resolveColor} from '@core/xlsx/theme'
 import type {XlsxColor} from '@core/xlsx/theme'
-import {parseCustomFilters} from '@core/format/filter'
+import {parseFilterColumn} from '@core/format/filter'
+import {parsePivot} from '@core/xlsx/pivotXml'
 import {ICON_SETS, isIconSet} from '@core/format/icons'
 import type {IconSetName} from '@core/format/icons'
 import {parseChartXml, parseDrawingXml, parseRels, parseSheetRange, resolvePath} from '@core/xlsx/charts'
@@ -249,6 +250,10 @@ interface SheetExtras {
   filters: Map<number, ColumnFilter>
   /** Цвета отрицательных гистограмм из x14-расширения: диапазон -> цвет. */
   negativeBars: Map<string, string>
+  /** Спарклайны из x14-расширения. */
+  sparklines: SparklineGroup[]
+  /** Сводные таблицы (определения из pivotTable + pivotCacheDefinition). */
+  pivots: PivotTable[]
 }
 
 interface ZipExtras {
@@ -274,8 +279,20 @@ async function readZipExtras(buffer: ArrayBuffer, warnings: ImportWarning[]): Pr
     return out
   }
   const read = (path: string) => zip.file(path)?.async('string') ?? Promise.resolve(undefined)
+  // цвета dxf-стилей: на них ссылается фильтр по цвету
+  const dxfColors: Array<{fill?: string; font?: string}> = []
   try {
     const xml = await read('xl/styles.xml')
+    const dxfs = xml && /<dxfs\b[^>]*>([\s\S]*?)<\/dxfs>/.exec(xml)
+    for (const d of dxfs ? dxfs[1].matchAll(/<dxf>([\s\S]*?)<\/dxf>/g) : []) {
+      const rgb = (re: RegExp) => {
+        const m = re.exec(d[1])
+        return m ? '#' + m[1].slice(-6).toUpperCase() : undefined
+      }
+      const fill = /<patternFill\b[^>]*patternType="none"/.test(d[1]) ? 'none'
+        : rgb(/<fill>[\s\S]*?<(?:bgColor|fgColor)\b[^>]*rgb="([0-9A-Fa-f]{6,8})"/)
+      dxfColors.push({fill, font: rgb(/<font>[\s\S]*?<color\b[^>]*rgb="([0-9A-Fa-f]{6,8})"/)})
+    }
     const font = xml && /<fonts[^>]*>\s*<font\b[^>]*>([\s\S]*?)<\/font>/.exec(xml)
     if (font) {
       const size = /<sz val="([\d.]+)"/.exec(font[1])
@@ -302,11 +319,12 @@ async function readZipExtras(buffer: ArrayBuffer, warnings: ImportWarning[]): Pr
     const rel = wbRels.get(rid)
     if (!rel) continue
     const path = resolvePath('xl/workbook.xml', rel.target)
-    const extras: SheetExtras = {validations: [], charts: [], filters: new Map(), negativeBars: new Map()}
+    const extras: SheetExtras = {validations: [], charts: [], filters: new Map(), negativeBars: new Map(), sparklines: [], pivots: []}
     out.sheets.set(name.toLowerCase(), extras)
     const xml = await read(path)
     if (!xml) continue
     extras.validations = parseValidationsXml(xml)
+    extras.sparklines = parseSparklines(xml, name)
     for (const m of xml.matchAll(/<x14:conditionalFormatting\b[\s\S]*?<\/x14:conditionalFormatting>/g)) {
       const neg = /<x14:negativeFillColor\b[^>]*rgb="[0-9A-Fa-f]{2}([0-9A-Fa-f]{6})"/.exec(m[0])
       const ref = /<xm:sqref>([^<]+)<\/xm:sqref>/.exec(m[0])
@@ -315,22 +333,30 @@ async function readZipExtras(buffer: ArrayBuffer, warnings: ImportWarning[]): Pr
     const af = /<autoFilter\b[^>]*>([\s\S]*?)<\/autoFilter>/.exec(xml)
     if (af) {
       for (const fc of af[1].matchAll(/<filterColumn colId="(\d+)"[^>]*>([\s\S]*?)<\/filterColumn>/g)) {
-        const custom = parseCustomFilters(fc[2])
-        if (custom) {
-          extras.filters.set(+fc[1], {custom})
-          continue
-        }
-        const fl = /<filters\b([^>]*)>([\s\S]*?)<\/filters>|<filters\b([^>]*)\/>/.exec(fc[2])
-        if (!fl) continue
-        const values = [...(fl[2] || '').matchAll(/<filter val="([^"]*)"/g)].map(x => unxml(x[1]))
-        if (/blank="(1|true)"/.test(fl[1] || fl[3] || '')) values.push('')
-        extras.filters.set(+fc[1], {values})
+        const f = parseFilterColumn(fc[2], (id, kind) => dxfColors[id]?.[kind])
+        if (f) extras.filters.set(+fc[1], f)
+      }
+    }
+    const dir = path.slice(0, path.lastIndexOf('/'))
+    const sheetRels = parseRels((await read(`${dir}/_rels/${path.slice(path.lastIndexOf('/') + 1)}.rels`)) || '')
+    // сводные таблицы листа
+    for (const rel of sheetRels.values()) {
+      if (!/\/pivotTable$/.test(rel.type)) continue
+      try {
+        const tPath = resolvePath(path, rel.target)
+        const tXml = await read(tPath)
+        if (!tXml) continue
+        const tRels = parseRels((await read(`${tPath.slice(0, tPath.lastIndexOf('/'))}/_rels/${tPath.slice(tPath.lastIndexOf('/') + 1)}.rels`)) || '')
+        const cRel = [...tRels.values()].find(r => /\/pivotCacheDefinition$/.test(r.type))
+        const cXml = cRel ? await read(resolvePath(tPath, cRel.target)) : undefined
+        const pv = cXml ? parsePivot(tXml, cXml, `pvt${out.sheets.size}x${extras.pivots.length}`) : null
+        if (pv) extras.pivots.push(pv)
+      } catch {
+        // повреждённая сводная — останутся значения
       }
     }
     const drawingRid = /<drawing r:id="([^"]+)"/.exec(xml)?.[1]
     if (!drawingRid) continue
-    const dir = path.slice(0, path.lastIndexOf('/'))
-    const sheetRels = parseRels((await read(`${dir}/_rels/${path.slice(path.lastIndexOf('/') + 1)}.rels`)) || '')
     const drel = sheetRels.get(drawingRid)
     if (!drel) continue
     const drawingPath = resolvePath(path, drel.target)
@@ -539,6 +565,48 @@ function cfRuleIn(rule: any, theme: string[]): CFRule | null {
   }
 }
 
+/** x14:sparklineGroup -> наши группы (места и данные — охватывающие диапазоны). */
+export function parseSparklines(xml: string, sheetName: string): SparklineGroup[] {
+  const out: SparklineGroup[] = []
+  const rgb = (body: string, tag: string) => {
+    const m = new RegExp(`<x14:${tag}\\b[^>]*rgb="[0-9A-Fa-f]{2}([0-9A-Fa-f]{6})"`).exec(body)
+    return m ? '#' + m[1].toUpperCase() : undefined
+  }
+  let n = 0
+  for (const m of xml.matchAll(/<x14:sparklineGroup\b([^>]*)>([\s\S]*?)<\/x14:sparklineGroup>/g)) {
+    const attrs = m[1]
+    const body = m[2]
+    const type = /type="column"/.test(attrs) ? 'column' : /type="stacked"/.test(attrs) ? 'winloss' : 'line'
+    let loc: CellRange | null = null
+    let src: CellRange | null = null
+    let srcSheet: string | undefined
+    const grow = (a: CellRange | null, b: CellRange): CellRange => (a
+      ? {r1: Math.min(a.r1, b.r1), c1: Math.min(a.c1, b.c1), r2: Math.max(a.r2, b.r2), c2: Math.max(a.c2, b.c2)}
+      : b)
+    for (const sp of body.matchAll(/<x14:sparkline>([\s\S]*?)<\/x14:sparkline>/g)) {
+      const f = /<xm:f>([^<]*)<\/xm:f>/.exec(sp[1])?.[1]
+      const sq = /<xm:sqref>([^<]*)<\/xm:sqref>/.exec(sp[1])?.[1]
+      const ref = f ? parseSheetRange(unxml(f)) : null
+      const at = sq ? decodeRef(sq.trim()) : null
+      if (!ref || !at) continue
+      srcSheet = ref.sheet
+      src = grow(src, ref.range)
+      loc = grow(loc, at)
+    }
+    if (!loc || !src) continue
+    const sameSheet = !srcSheet || srcSheet.toLowerCase() === sheetName.toLowerCase()
+    out.push({
+      id: `spk${n++}`, type, location: loc,
+      source: sameSheet ? {range: src} : {sheet: srcSheet, range: src},
+      color: rgb(body, 'colorSeries') || '#376092',
+      negativeColor: rgb(body, 'colorNegative') || '#D00000',
+      ...(/markers="(1|true)"/.test(attrs) ? {markers: true} : {}),
+      ...(/high="(1|true)"/.test(attrs) || /low="(1|true)"/.test(attrs) ? {highLow: true} : {})
+    })
+  }
+  return out
+}
+
 function condFormatsFrom(ws: AnyWs, theme: string[], negativeBars?: Map<string, string>): SheetState['condFormats'] {
   const list: Array<{priority: number; range: CellRange; rule: CFRule}> = []
   for (const cf of (ws.conditionalFormattings || []) as any[]) {
@@ -740,6 +808,8 @@ function sheetFromExcelJS(
       sheet.autoFilter = {range: g, columns}
     }
   }
+  if (extras?.sparklines.length) sheet.sparklines = extras.sparklines
+  if (extras?.pivots.length) sheet.pivots = extras.pivots
   if (extras?.charts.length) {
     const colPx = (i: number) => (sheet.hiddenCols?.[i] ? 0 : sheet.colState[i] ?? sheet.defaultColWidth!)
     const rowPx = (i: number) => (sheet.hiddenRows?.[i] ? 0 : sheet.rowState[i] ?? sheet.defaultRowHeight!)
@@ -757,6 +827,7 @@ function sheetFromExcelJS(
       let y = 22 + ch.rowOff
       for (let i = 0; i < ch.row; i++) y += rowPx(i)
       const chart: ChartObject = {id: `cht${sheetIndex}x${n++}`, type: ch.type, title: ch.title, range, x: Math.round(x), y: Math.round(y)}
+      if (ch.secondary?.length) chart.secondary = ch.secondary
       sheet.charts.push(chart)
     }
   }

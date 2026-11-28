@@ -31,6 +31,10 @@ export interface ChartExport {
   cat: CellRange | null
   labels: string[]
   series: ChartSeriesExport[]
+  /** Числовые X (точечная). */
+  xs?: number[]
+  /** Индексы серий на вспомогательной оси. */
+  secondary?: number[]
 }
 
 function strCache(items: string[]): string {
@@ -44,37 +48,69 @@ function numCache(items: number[]): string {
     items.map((v, i) => `<c:pt idx="${i}"><c:v>${v}</c:v></c:pt>`).join('') + '</c:numCache>'
 }
 
+const CAT_AX = (id: number, cross: number, del: boolean) =>
+  `<c:catAx><c:axId val="${id}"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="${del ? 1 : 0}"/>` +
+  '<c:axPos val="b"/><c:numFmt formatCode="General" sourceLinked="1"/><c:tickLblPos val="low"/>' +
+  `<c:crossAx val="${cross}"/><c:crosses val="autoZero"/><c:auto val="1"/><c:lblAlgn val="ctr"/><c:lblOffset val="100"/><c:noMultiLvlLbl val="0"/></c:catAx>`
+
+const VAL_AX = (id: number, cross: number, pos: 'l' | 'r' | 'b', opts: {grid?: boolean; crosses?: string; between?: boolean} = {}) =>
+  `<c:valAx><c:axId val="${id}"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/>` +
+  `<c:axPos val="${pos}"/>${opts.grid ? '<c:majorGridlines/>' : ''}<c:numFmt formatCode="General" sourceLinked="1"/>` +
+  `<c:tickLblPos val="nextTo"/><c:crossAx val="${cross}"/><c:crosses val="${opts.crosses || 'autoZero'}"/>` +
+  (opts.between === false ? '' : '<c:crossBetween val="between"/>') + '</c:valAx>'
+
 /** xl/charts/chartN.xml */
 export function chartXml(ch: ChartExport): string {
-  const cat = ch.cat
-    ? `<c:cat><c:strRef><c:f>${xml(absRange(ch.sheetName, ch.cat))}</c:f>${strCache(ch.labels)}</c:strRef></c:cat>`
-    : ''
-  const marker = ch.type === 'line' ? '<c:marker><c:symbol val="circle"/><c:size val="5"/></c:marker>' : ''
+  const ref = (g: CellRange) => xml(absRange(ch.sheetName, g))
+  const cat = (tag: 'cat' | 'xVal') => (ch.cat
+    ? tag === 'xVal' && ch.xs
+      ? `<c:xVal><c:numRef><c:f>${ref(ch.cat)}</c:f>${numCache(ch.xs)}</c:numRef></c:xVal>`
+      : `<c:${tag}><c:strRef><c:f>${ref(ch.cat)}</c:f>${strCache(ch.labels)}</c:strRef></c:${tag}>`
+    : '')
+  const isPie = ch.type === 'pie' || ch.type === 'doughnut'
   // у круговой диаграммы — только первая серия, как и у нас на листе
-  const list = ch.type === 'pie' ? ch.series.slice(0, 1) : ch.series
-  const ser = list.map((s, i) => {
+  const list = isPie ? ch.series.slice(0, 1) : ch.series
+  const sec = new Set(isPie || ch.type === 'scatter' || list.length < 2 ? [] : (ch.secondary || []).filter(i => i < list.length))
+  if (sec.size === list.length) sec.delete(0)
+  const serXml = (s: ChartSeriesExport, i: number, kind: ChartType) => {
     const tx = s.name
-      ? `<c:tx><c:strRef><c:f>${xml(absRange(ch.sheetName, {r1: s.name.r, c1: s.name.c, r2: s.name.r, c2: s.name.c}))}</c:f>${strCache([s.seriesName])}</c:strRef></c:tx>`
+      ? `<c:tx><c:strRef><c:f>${ref({r1: s.name.r, c1: s.name.c, r2: s.name.r, c2: s.name.c})}</c:f>${strCache([s.seriesName])}</c:strRef></c:tx>`
       : ''
-    const val = `<c:val><c:numRef><c:f>${xml(absRange(ch.sheetName, s.val))}</c:f>${numCache(s.values)}</c:numRef></c:val>`
-    return `<c:ser><c:idx val="${i}"/><c:order val="${i}"/>${tx}${marker}${cat}${val}${ch.type === 'line' ? '<c:smooth val="0"/>' : ''}</c:ser>`
-  }).join('')
-  const axes = '<c:axId val="50010"/><c:axId val="50020"/>'
-  let plot: string
-  if (ch.type === 'pie') {
-    plot = `<c:pieChart><c:varyColors val="1"/>${ser}<c:firstSliceAng val="0"/></c:pieChart>`
-  } else if (ch.type === 'line') {
-    plot = `<c:lineChart><c:grouping val="standard"/><c:varyColors val="0"/>${ser}<c:marker val="1"/>${axes}</c:lineChart>`
-  } else {
-    plot = `<c:barChart><c:barDir val="col"/><c:grouping val="clustered"/><c:varyColors val="0"/>${ser}<c:gapWidth val="150"/>${axes}</c:barChart>`
+    const nums = `<c:numRef><c:f>${ref(s.val)}</c:f>${numCache(s.values)}</c:numRef>`
+    if (kind === 'scatter') {
+      return `<c:ser><c:idx val="${i}"/><c:order val="${i}"/>${tx}<c:spPr><a:ln w="19050"><a:noFill/></a:ln></c:spPr>` +
+        `<c:marker><c:symbol val="circle"/><c:size val="5"/></c:marker>${cat('xVal')}<c:yVal>${nums}</c:yVal><c:smooth val="0"/></c:ser>`
+    }
+    const marker = kind === 'line' ? '<c:marker><c:symbol val="circle"/><c:size val="5"/></c:marker>' : ''
+    // столбцы ниже нуля — без инверсии цвета (иначе Excel красит их белым)
+    const invert = kind === 'bar' ? '<c:invertIfNegative val="0"/>' : ''
+    return `<c:ser><c:idx val="${i}"/><c:order val="${i}"/>${tx}${invert}${marker}${cat('cat')}<c:val>${nums}</c:val>${kind === 'line' ? '<c:smooth val="0"/>' : ''}</c:ser>`
   }
-  if (ch.type !== 'pie') {
-    plot += '<c:catAx><c:axId val="50010"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/>' +
-      '<c:axPos val="b"/><c:numFmt formatCode="General" sourceLinked="1"/><c:tickLblPos val="nextTo"/><c:crossAx val="50020"/><c:crosses val="autoZero"/>' +
-      '<c:auto val="1"/><c:lblAlgn val="ctr"/><c:lblOffset val="100"/><c:noMultiLvlLbl val="0"/></c:catAx>' +
-      '<c:valAx><c:axId val="50020"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/>' +
-      '<c:axPos val="l"/><c:majorGridlines/><c:numFmt formatCode="General" sourceLinked="1"/><c:tickLblPos val="nextTo"/>' +
-      '<c:crossAx val="50010"/><c:crosses val="autoZero"/><c:crossBetween val="between"/></c:valAx>'
+  /** Группа диаграммы одного типа с осями ax1/ax2. */
+  const group = (kind: ChartType, items: Array<[ChartSeriesExport, number]>, ax1: number, ax2: number) => {
+    const ser = items.map(([x, i]) => serXml(x, i, kind)).join('')
+    const axes = `<c:axId val="${ax1}"/><c:axId val="${ax2}"/>`
+    switch (kind) {
+      case 'pie': return `<c:pieChart><c:varyColors val="1"/>${ser}<c:firstSliceAng val="0"/></c:pieChart>`
+      case 'doughnut': return `<c:doughnutChart><c:varyColors val="1"/>${ser}<c:firstSliceAng val="0"/><c:holeSize val="55"/></c:doughnutChart>`
+      case 'line': return `<c:lineChart><c:grouping val="standard"/><c:varyColors val="0"/>${ser}<c:marker val="1"/>${axes}</c:lineChart>`
+      case 'area': return `<c:areaChart><c:grouping val="standard"/><c:varyColors val="0"/>${ser}${axes}</c:areaChart>`
+      case 'scatter': return `<c:scatterChart><c:scatterStyle val="lineMarker"/><c:varyColors val="0"/>${ser}${axes}</c:scatterChart>`
+      default: return `<c:barChart><c:barDir val="col"/><c:grouping val="clustered"/><c:varyColors val="0"/>${ser}<c:gapWidth val="150"/>${axes}</c:barChart>`
+    }
+  }
+  const items = list.map((x, i) => [x, i] as [ChartSeriesExport, number])
+  let plot = group(ch.type, items.filter(([, i]) => !sec.has(i)), 50010, 50020)
+  if (ch.type === 'scatter') {
+    plot += VAL_AX(50010, 50020, 'b', {between: false}) + VAL_AX(50020, 50010, 'l', {grid: true, between: false})
+  } else if (!isPie) {
+    plot += CAT_AX(50010, 50020, false) + VAL_AX(50020, 50010, 'l', {grid: true})
+  }
+  if (sec.size) {
+    // вспомогательная ось: у гистограммы серии справа — линией (комбинированная диаграмма)
+    const kind: ChartType = ch.type === 'bar' ? 'line' : ch.type
+    plot += group(kind, items.filter(([, i]) => sec.has(i)), 50030, 50040) +
+      CAT_AX(50030, 50040, true) + VAL_AX(50040, 50030, 'r', {crosses: 'max'})
   }
   const title = ch.title
     ? `<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>${xml(ch.title)}</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title><c:autoTitleDeleted val="0"/>`
@@ -85,7 +121,7 @@ export function chartXml(ch: ChartExport): string {
     'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
     '<c:roundedCorners val="0"/>' +
     `<c:chart>${title}<c:plotArea><c:layout/>${plot}</c:plotArea>` +
-    `<c:legend><c:legendPos val="${ch.type === 'pie' ? 'r' : 'b'}"/><c:overlay val="0"/></c:legend>` +
+    `<c:legend><c:legendPos val="${isPie ? 'r' : 'b'}"/><c:overlay val="0"/></c:legend>` +
     '<c:plotVisOnly val="1"/><c:dispBlanksAs val="gap"/></c:chart></c:chartSpace>'
 }
 
@@ -139,6 +175,8 @@ export interface ParsedChart {
   title: string
   /** Ссылки серии как в файле: Лист!$A$2:$A$5. */
   refs: string[]
+  /** Порядковые номера серий на вспомогательной оси. */
+  secondary?: number[]
 }
 
 const decode = (s: string) => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"')
@@ -149,7 +187,8 @@ export function parseChartXml(text: string): ParsedChart | null {
   const kind = /<c:(barChart|bar3DChart|lineChart|line3DChart|areaChart|area3DChart|pieChart|pie3DChart|doughnutChart|scatterChart|radarChart)\b/.exec(text)
   if (!kind) return null
   const k = kind[1]
-  const type: ChartType = /^(pie|doughnut)/.test(k) ? 'pie' : /^(line|area|scatter|radar)/.test(k) ? 'line' : 'bar'
+  const type: ChartType = /^pie/.test(k) ? 'pie' : /^doughnut/.test(k) ? 'doughnut' : /^area/.test(k) ? 'area'
+    : /^scatter/.test(k) ? 'scatter' : /^(line|radar)/.test(k) ? 'line' : 'bar'
   let title = ''
   const t = /<c:title>([\s\S]*?)<\/c:title>/.exec(text)
   if (t) {
@@ -162,7 +201,20 @@ export function parseChartXml(text: string): ParsedChart | null {
   // ссылки всех серий: из них собирается общий диапазон графика
   const refs = [...text.matchAll(/<c:ser>([\s\S]*?)<\/c:ser>/g)]
       .flatMap(s => [...s[1].matchAll(/<c:f>([\s\S]*?)<\/c:f>/g)].map(m => decode(m[1])))
-  return {type, title, refs}
+  // серии групп, чья ось значений справа, — на вспомогательной оси
+  const rightAxes = new Set([...text.matchAll(/<c:valAx>([\s\S]*?)<\/c:valAx>/g)]
+      .filter(m => /<c:axPos val="r"\/>/.test(m[1]))
+      .map(m => /<c:axId val="(\d+)"\/>/.exec(m[1])?.[1]))
+  const secondary: number[] = []
+  for (const g of text.matchAll(/<c:(?:bar|line|area|scatter|radar)(?:3D)?Chart>([\s\S]*?)<\/c:(?:bar|line|area|scatter|radar)(?:3D)?Chart>/g)) {
+    const ids = [...g[1].matchAll(/<c:axId val="(\d+)"\/>/g)].map(m => m[1])
+    if (!ids.some(id => rightAxes.has(id))) continue
+    for (const ser of g[1].matchAll(/<c:ser>([\s\S]*?)<\/c:ser>/g)) {
+      const order = /<c:order val="(\d+)"\/>/.exec(ser[1])
+      if (order) secondary.push(+order[1])
+    }
+  }
+  return secondary.length ? {type, title, refs, secondary} : {type, title, refs}
 }
 
 /** Разбор "Лист!$A$1:$B$5" -> имя листа и диапазон. */

@@ -3,13 +3,13 @@
 // типизированы (числа/даты/проценты/логика/ошибки), стили, форматы, размеры,
 // объединения, закрепление областей.
 
-import type {AppState, CFRule, CFStyle, CellRange, CellStyles, ColumnFilter, SheetState} from '@/redux/types'
+import type {AppState, CFRule, CFStyle, CellRange, CellStyles, ColumnFilter, PivotTable, SheetState, SparklineGroup} from '@/redux/types'
 import {createEvaluator, mayReturnArray} from '@core/formula/evaluator'
 import type {Evaluator} from '@core/formula/evaluator'
 import {parseFormula} from '@core/formula/parser'
 import type {Node} from '@core/formula/parser'
 import {colToLetters} from '@core/formula/cellRef'
-import {renameSheetInFormula} from '@core/formula/refShift'
+import {quoteSheetName, renameSheetInFormula} from '@core/formula/refShift'
 import {FormulaError, dateTextKind, parseDateText, parseNumberText, rawToValue} from '@core/formula/values'
 import type {CellValue} from '@core/formula/values'
 import {SheetDisplay} from '@core/format/display'
@@ -20,7 +20,10 @@ import {cssToRgb} from '@core/xlsx/styles'
 import {toExcelStyle} from '@core/xlsx/styles'
 import type {DefaultFont} from '@core/xlsx/styles'
 import {CHART_H, CHART_W, chartXml, drawingXml} from '@core/xlsx/charts'
-import {customFiltersXml, isFilterActive} from '@core/format/filter'
+import {filterColumnXml, isFilterActive} from '@core/format/filter'
+import {sparklineCells} from '@core/chart/sparkline'
+import {pivotCacheXml, pivotExportable, pivotTableXml} from '@core/xlsx/pivotXml'
+import type {PivotFieldInfo} from '@core/xlsx/pivotXml'
 import {defaultThresholds, ICON_SETS} from '@core/format/icons'
 import type {ChartExport, ChartPlacement} from '@core/xlsx/charts'
 
@@ -250,12 +253,16 @@ const rangeAddr = (g: CellRange) => g.r1 === g.r2 && g.c1 === g.c2
 interface SheetMeta {
   /** Адреса якорей динамических массивов (cm="1"). */
   dynamic: string[]
-  /** Есть гистограммы (у ExcelJS битая ссылка на x14-расширение — вычищаем). */
   /** Гистограммы по приоритету: для x14-расширения (отрицательные значения и ось). */
   dataBars: Array<{priority: number; negative: string}>
   /** Отборы автофильтра: номер столбца внутри диапазона -> значения. */
   filters: Array<{colId: number; filter: ColumnFilter}>
   charts: Array<ChartExport & ChartPlacement>
+  /** Спарклайны (x14-расширение листа). */
+  sparklines: SparklineGroup[]
+  /** Сводные таблицы (живые, с кэшем refreshOnLoad). */
+  pivots: Array<{pivot: PivotTable; fields: PivotFieldInfo[]; sourceSheet: string; captions: string[]}>
+  sheetName: string
   colSize: (i: number) => number
   rowSize: (i: number) => number
 }
@@ -392,7 +399,10 @@ function writeSheet(
     display: SheetDisplay,
     sheetNames: Map<string, string>
 ): SheetMeta {
-  const meta: SheetMeta = {dynamic: [], dataBars: [], filters: [], charts: [], colSize: () => 0, rowSize: () => 0}
+  const meta: SheetMeta = {
+    dynamic: [], dataBars: [], filters: [], charts: [], sparklines: sheet.sparklines || [], pivots: [], sheetName: name,
+    colSize: () => 0, rowSize: () => 0
+  }
   // формулы ссылаются на имена листов, которые в файле могли поменяться (запрещённые символы)
   const fileFormula = (raw: string) => {
     let f = raw
@@ -508,6 +518,8 @@ function writeSheet(
       sheetName: name,
       cat: lay.cat,
       labels: data.labels,
+      ...(data.xs ? {xs: data.xs} : {}),
+      ...(chart.secondary?.length ? {secondary: chart.secondary} : {}),
       series: lay.series.map((s, k) => ({
         val: s.val,
         name: s.name,
@@ -552,6 +564,57 @@ async function buildWorkbookMeta(state: AppState) {
   const fileNames = state.sheets.map(s => safeSheetName(s.name, used))
   const sheetNames = new Map(state.sheets.map((s, i) => [s.name, fileNames[i]]))
   const metas = state.sheets.map((sheet, i) => writeSheet(wb, sheet, i, fileNames[i], ev, display, sheetNames))
+  // сводные: поля источника и подписи значений (как в ячейках вывода)
+  state.sheets.forEach((sheet, i) => {
+    for (const p of sheet.pivots || []) {
+      if (!pivotExportable(p) || !p.area) continue
+      const src = state.sheets.findIndex(s => s.name.toLowerCase() === p.source.sheet.toLowerCase())
+      if (src < 0) continue
+      const g = p.source.range
+      const fields: PivotFieldInfo[] = []
+      for (let c = g.c1; c <= g.c2; c++) {
+        const name = display.cell(src, g.r1, c).text.trim() || `#${c - g.c1 + 1}`
+        const seen = new Map<string, string | number>()
+        let numeric = true
+        let min = Infinity
+        let max = -Infinity
+        for (let r = g.r1 + 1; r <= g.r2; r++) {
+          const d = display.cell(src, r, c)
+          if (d.text === '') continue
+          if (typeof d.value === 'number') {
+            min = Math.min(min, d.value)
+            max = Math.max(max, d.value)
+            if (!seen.has('n' + d.value)) seen.set('n' + d.value, d.value)
+          } else {
+            numeric = false
+            const s = String(d.value)
+            if (!seen.has('s' + s)) seen.set('s' + s, s)
+          }
+        }
+        // порядок элементов как в нашей сводной: числа по значению, текст по алфавиту
+        const items = [...seen.values()].sort((x, y) => (typeof x === 'number' && typeof y === 'number' ? x - y
+          : typeof x === 'number' ? -1 : typeof y === 'number' ? 1 : String(x).localeCompare(String(y))))
+        fields.push({name, items, numeric, ...(numeric && isFinite(min) ? {min, max} : {})})
+      }
+      // имена полей кэша должны быть уникальны
+      const used = new Set<string>()
+      for (const f of fields) {
+        let n = f.name
+        for (let k = 2; used.has(n.toLowerCase()); k++) n = `${f.name}${k}`
+        used.add(n.toLowerCase())
+        f.name = n
+      }
+      const lead = Math.max(1, p.rows.length)
+      const a = p.area
+      const captions = p.values.map((v, vi) => {
+        const at = !p.cols.length ? [a.r1 + (p.values.length > 1 ? 1 : 0), a.c1 + lead + vi]
+          : p.values.length > 1 ? [a.r1 + 1, a.c1 + lead + vi] : [a.r1, a.c1]
+        const text = sheet.dataState[`${at[0]}:${at[1]}`] || `${v.agg} ${fields[v.field]?.name || ''}`
+        return text.replace(/^'/, '')
+      })
+      metas[i].pivots.push({pivot: p, fields, sourceSheet: fileNames[src], captions})
+    }
+  })
   if (state.activeSheet > 0) {
     ;(wb as unknown as {views: unknown[]}).views = [{activeTab: state.activeSheet}]
   }
@@ -629,9 +692,34 @@ function dataBarExt(xml: string, bars: SheetMeta['dataBars'], sheetNo: number): 
   })
   if (!exts.length) return xml
   const block = `<ext uri="{78C0D931-6437-407d-A8EE-F0AAD7539E65}" xmlns:x14="${X14}"><x14:conditionalFormattings>${exts.join('')}</x14:conditionalFormattings></ext>`
-  // extLst листа — последний элемент worksheet
+  return appendSheetExt(xml, block)
+}
+
+/** Дописывает <ext> в extLst листа (это последний элемент worksheet). */
+function appendSheetExt(xml: string, block: string): string {
   if (/<\/extLst>\s*<\/worksheet>\s*$/.test(xml)) return xml.replace(/<\/extLst>(\s*<\/worksheet>\s*)$/, block + '</extLst>$1')
   return xml.replace(/<\/worksheet>\s*$/, `<extLst>${block}</extLst></worksheet>`)
+}
+
+/** Спарклайны листа -> x14:sparklineGroups. */
+function sparklineExt(groups: SparklineGroup[], sheetName: string): string {
+  const rgb = (c: string | undefined, def: string) => 'FF' + (cssToRgb(c || def) || def.slice(1))
+  const body = groups.map(g => {
+    const type = g.type === 'column' ? ' type="column"' : g.type === 'winloss' ? ' type="stacked"' : ''
+    const flags = (g.markers ? ' markers="1"' : '') + (g.highLow ? ' high="1" low="1"' : '') + (g.type !== 'line' ? ' negative="1"' : '')
+    const neg = rgb(g.negativeColor, '#D00000')
+    const lines = sparklineCells(g).map(cell => {
+      const f = `${quoteSheetName(g.source.sheet || sheetName)}!${rangeAddr(cell.data)}`
+      return `<x14:sparkline><xm:f>${escXml(f)}</xm:f><xm:sqref>${addr(cell.r, cell.c)}</xm:sqref></x14:sparkline>`
+    }).join('')
+    return `<x14:sparklineGroup${type} displayEmptyCellsAs="gap"${flags}>` +
+      `<x14:colorSeries rgb="${rgb(g.color, '#376092')}"/><x14:colorNegative rgb="${neg}"/><x14:colorAxis rgb="FF000000"/>` +
+      `<x14:colorMarkers rgb="${rgb(g.color, '#376092')}"/><x14:colorFirst rgb="${neg}"/><x14:colorLast rgb="${neg}"/>` +
+      `<x14:colorHigh rgb="${neg}"/><x14:colorLow rgb="${neg}"/>` +
+      `<x14:sparklines>${lines}</x14:sparklines></x14:sparklineGroup>`
+  }).join('')
+  return `<ext uri="{05C60535-1F16-4fd2-B633-F4F36F0B64E0}" xmlns:x14="${X14}">` +
+    `<x14:sparklineGroups xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main">${body}</x14:sparklineGroups></ext>`
 }
 
 async function postProcess(
@@ -642,7 +730,7 @@ async function postProcess(
   const needCharts = metas.some(m => m.charts.length)
   const needDynamic = metas.some(m => m.dynamic.length)
   const needFilters = metas.some(m => m.filters.length)
-  const needFix = metas.some(m => m.dataBars.length)
+  const needFix = metas.some(m => m.dataBars.length || m.sparklines.length || m.pivots.length)
   if (!names.length && !needCharts && !needDynamic && !needFilters && !needFix) return buf
   const JSZip = (await import('jszip')).default
   const zip = await JSZip.loadAsync(buf)
@@ -676,8 +764,36 @@ async function postProcess(
     }
   }
 
+  // фильтр по цвету ссылается на dxf-стиль с этим цветом
+  const colorDxf = new Map<string, number>()
+  const colors = metas.flatMap(m => m.filters.map(f => f.filter.color).filter((c): c is NonNullable<typeof c> => !!c))
+  if (colors.length && zip.file('xl/styles.xml')) {
+    let styles = await zip.file('xl/styles.xml')!.async('string')
+    const count = Number(/<dxfs\b[^>]*count="(\d+)"/.exec(styles)?.[1] || (styles.match(/<dxf>/g) || []).length)
+    const add: string[] = []
+    for (const c of colors) {
+      const key = `${c.kind}:${c.color}`
+      if (colorDxf.has(key)) continue
+      const rgb = 'FF' + (cssToRgb(c.color === 'none' ? '#FFFFFF' : c.color) || 'FFFFFF')
+      colorDxf.set(key, count + add.length)
+      add.push(c.kind === 'font'
+        ? `<dxf><font><color rgb="${rgb}"/></font></dxf>`
+        : c.color === 'none'
+          ? '<dxf><fill><patternFill patternType="none"/></fill></dxf>'
+          : `<dxf><fill><patternFill patternType="solid"><fgColor rgb="${rgb}"/><bgColor rgb="${rgb}"/></patternFill></fill></dxf>`)
+    }
+    const total = count + add.length
+    if (/<dxfs\b[^>]*\/>/.test(styles)) styles = styles.replace(/<dxfs\b[^>]*\/>/, `<dxfs count="${total}">${add.join('')}</dxfs>`)
+    else if (/<dxfs\b/.test(styles)) styles = styles.replace(/<dxfs\b[^>]*>/, `<dxfs count="${total}">`).replace('</dxfs>', add.join('') + '</dxfs>')
+    else if (/<tableStyles\b/.test(styles)) styles = styles.replace(/<tableStyles\b/, `<dxfs count="${total}">${add.join('')}</dxfs><tableStyles`)
+    else styles = styles.replace('</styleSheet>', `<dxfs count="${total}">${add.join('')}</dxfs></styleSheet>`)
+    zip.file('xl/styles.xml', styles)
+  }
+
   let chartNo = 0
   let drawingNo = 0
+  let pivotNo = 0
+  const caches: string[] = []
   for (let i = 0; i < metas.length; i++) {
     const meta = metas[i]
     const path = sheetPaths[i]
@@ -686,16 +802,13 @@ async function postProcess(
     // гистограмма в формате Excel 2007 — без пустой ссылки на x14-расширение
     xml = xml.replace(/<extLst><ext uri="\{B025F937-C7B1-47D3-B67F-A62EFF666E3E\}"[^>]*><x14:id\s*\/><\/ext><\/extLst>/g, '')
     if (meta.dataBars.length) xml = dataBarExt(xml, meta.dataBars, i)
+    if (meta.sparklines.length) xml = appendSheetExt(xml, sparklineExt(meta.sparklines, meta.sheetName))
     for (const a of meta.dynamic) {
       xml = xml.replace(new RegExp(`<c r="${a}"(?![^>]*\\scm=)`), `<c r="${a}" cm="1"`)
     }
     if (meta.filters.length) {
-      const cols = meta.filters.map(({colId, filter: f}) => {
-        if (f.custom?.items.length) return `<filterColumn colId="${colId}">${customFiltersXml(f.custom)}</filterColumn>`
-        const values = f.values || []
-        return `<filterColumn colId="${colId}"><filters${values.includes('') ? ' blank="1"' : ''}>` +
-          values.filter(v => v !== '').map(v => `<filter val="${escXml(v)}"/>`).join('') + '</filters></filterColumn>'
-      }).join('')
+      const cols = meta.filters.map(({colId, filter: f}) =>
+        filterColumnXml(colId, f, f.color ? colorDxf.get(`${f.color.kind}:${f.color.color}`) : undefined)).join('')
       xml = xml.replace(/<autoFilter ref="([^"]+)"\s*\/>/, `<autoFilter ref="$1">${cols}</autoFilter>`)
     }
     if (meta.charts.length) {
@@ -729,7 +842,38 @@ async function postProcess(
       zip.file(`xl/drawings/_rels/drawing${drawingNo}.xml.rels`, drawingRels!)
       types = addOverride(types, `/xl/drawings/drawing${drawingNo}.xml`, 'application/vnd.openxmlformats-officedocument.drawing+xml')
     }
+    if (meta.pivots.length) {
+      const dir = path.slice(0, path.lastIndexOf('/'))
+      const file = path.slice(path.lastIndexOf('/') + 1)
+      const relsPath = `${dir}/_rels/${file}.rels`
+      let rels = zip.file(relsPath) ? await zip.file(relsPath)!.async('string') : null
+      for (const pv of meta.pivots) {
+        pivotNo++
+        const cacheId = pivotNo
+        zip.file(`xl/pivotCache/pivotCacheDefinition${pivotNo}.xml`, pivotCacheXml(pv.pivot, pv.sourceSheet, pv.fields))
+        types = addOverride(types, `/xl/pivotCache/pivotCacheDefinition${pivotNo}.xml`, 'application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheDefinition+xml')
+        const rid = freeRid(wbRels, 'rIdPc')
+        wbRels = addRel(wbRels, rid, 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition', `pivotCache/pivotCacheDefinition${pivotNo}.xml`)
+        caches.push(`<pivotCache cacheId="${cacheId}" r:id="${rid}"/>`)
+        zip.file(`xl/pivotTables/pivotTable${pivotNo}.xml`, pivotTableXml(pv.pivot, cacheId, pv.fields, (_agg, _f) => pv.captions[pv.pivot.values.findIndex(v => v.agg === _agg && pv.fields[v.field]?.name === _f)] || `${_agg} ${_f}`))
+        zip.file(`xl/pivotTables/_rels/pivotTable${pivotNo}.xml.rels`, addRel(null, 'rId1',
+            'http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition', `../pivotCache/pivotCacheDefinition${pivotNo}.xml`))
+        types = addOverride(types, `/xl/pivotTables/pivotTable${pivotNo}.xml`, 'application/vnd.openxmlformats-officedocument.spreadsheetml.pivotTable+xml')
+        rels = addRel(rels, freeRid(rels, 'rIdPt'), 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotTable', `../pivotTables/pivotTable${pivotNo}.xml`)
+      }
+      zip.file(relsPath, rels!)
+    }
     zip.file(path, xml)
+  }
+  if (caches.length) {
+    // pivotCaches — после calcPr (порядок элементов workbook важен)
+    const block = `<pivotCaches>${caches.join('')}</pivotCaches>`
+    if (/<calcPr\b[^>]*\/>/.test(wbXml)) wbXml = wbXml.replace(/(<calcPr\b[^>]*\/>)/, `$1${block}`)
+    else if (/<\/calcPr>/.test(wbXml)) wbXml = wbXml.replace('</calcPr>', '</calcPr>' + block)
+    else wbXml = wbXml.replace(/(<extLst>[\s\S]*<\/extLst>)?\s*<\/workbook>/, `${block}$1</workbook>`)
+    if (!/xmlns:r=/.test(wbXml.slice(0, 800))) {
+      wbXml = wbXml.replace('<workbook ', '<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" ')
+    }
   }
   zip.file('[Content_Types].xml', types)
   zip.file('xl/workbook.xml', wbXml)

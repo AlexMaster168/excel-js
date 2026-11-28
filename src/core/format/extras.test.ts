@@ -144,3 +144,111 @@ describe('графики с несколькими сериями', () => {
     expect(parseChartXml(xml)!.refs).toEqual(['S!$B$1', 'S!$A$2:$A$4', 'S!$B$2:$B$4', 'S!$C$1', 'S!$A$2:$A$4', 'S!$C$2:$C$4'])
   })
 })
+
+describe('графики: отрицательные, новые типы, вспомогательная ось', () => {
+  it('шкала с нулём внутри и «круглыми» делениями', async () => {
+    const {niceScale} = await import('@core/chart/render')
+    expect(niceScale(-35, 120)).toEqual({lo: -50, hi: 150, step: 50})
+    expect(niceScale(3, 7)).toEqual({lo: 0, hi: 8, step: 2})
+    expect(niceScale(10, 20, false)).toEqual({lo: 10, hi: 20, step: 2.5})
+  })
+
+  it('отрицательный столбец уходит вниз от нуля и красится красным', () => {
+    const svg = renderChartSvg('bar', {labels: ['A', 'B'], values: [10, -5]})
+    const rects = [...svg.matchAll(/<rect x="[\d.]+" y="([\d.]+)" width="[\d.]+"\s+height="([\d.]+)" fill="([^"]+)"/g)]
+    expect(rects).toHaveLength(2)
+    const [pos, neg] = rects.map(m => ({y: +m[1], h: +m[2], fill: m[3]}))
+    expect(neg.fill).toBe('#ff6b6b')
+    // низ положительного = верх отрицательного = линия нуля
+    expect(Math.abs(pos.y + pos.h - neg.y)).toBeLessThan(0.02)
+  })
+
+  it('с областями, точечная и кольцевая', () => {
+    const data = {labels: ['1', '2', '3'], values: [3, 5, 4], xs: [1, 2, 3]}
+    expect(count(renderChartSvg('area', data), 'polygon')).toBe(1)
+    expect(count(renderChartSvg('scatter', data), 'circle')).toBe(3)
+    const donut = renderChartSvg('doughnut', data)
+    expect(count(donut, 'path')).toBe(3)
+    expect(donut).toMatch(/A[\d.]+,[\d.]+ 0 [01] 0/) // внутренняя дуга кольца
+  })
+
+  it('вспомогательная ось: правые подписи, у гистограммы серия справа — линией', () => {
+    const data = {labels: ['a', 'b'], values: [100, 200], series: [{name: 'Выручка', values: [100, 200]}, {name: 'Маржа', values: [0.1, 0.3]}]}
+    const svg = renderChartSvg('bar', data, {secondary: [1]})
+    expect(count(svg, 'polyline')).toBe(1)
+    expect(svg.match(/text-anchor="start"/g)!.length).toBeGreaterThan(1)
+    expect(svg).toContain('Маржа ↗')
+  })
+
+  it('xlsx: комбинированная диаграмма — вторая группа на правой оси, точечная с числовыми X', () => {
+    const base = {title: '', sheetName: 'S', cat: {r1: 1, c1: 0, r2: 2, c2: 0}, labels: ['1', '2']}
+    const series = [
+      {val: {r1: 1, c1: 1, r2: 2, c2: 1}, name: null, values: [1, 2], seriesName: ''},
+      {val: {r1: 1, c1: 2, r2: 2, c2: 2}, name: null, values: [3, 4], seriesName: ''}
+    ]
+    const combo = chartXml({...base, type: 'bar', series, secondary: [1]})
+    expect(combo).toContain('<c:barChart>')
+    expect(combo).toContain('<c:lineChart>')
+    expect(combo).toContain('<c:axPos val="r"/>')
+    expect(parseChartXml(combo)).toMatchObject({type: 'bar', secondary: [1]})
+    const sc = chartXml({...base, type: 'scatter', series: series.slice(0, 1), xs: [1, 2]})
+    expect(sc).toContain('<c:xVal><c:numRef>')
+    expect(parseChartXml(sc)!.type).toBe('scatter')
+  })
+})
+
+describe('автофильтр: первые 10, среднее, даты, цвет', () => {
+  it('passesFilter с контекстом столбца', async () => {
+    const {passesFilter} = await import('@core/format/filter')
+    const ctx = {sorted: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], mean: 5.5}
+    expect([10, 8, 7].map(v => passesFilter({top10: {top: true, percent: false, count: 3}}, '', v, ctx))).toEqual([true, true, false])
+    expect([1, 2, 3].map(v => passesFilter({top10: {top: false, percent: true, count: 20}}, '', v, ctx))).toEqual([true, true, false])
+    expect(passesFilter({dynamic: 'belowAverage'}, '', 5, ctx)).toBe(true)
+    // 45658 = 02.01.2025
+    expect(passesFilter({dates: [{y: 2025, m: 1}]}, '', 45658)).toBe(true)
+    // отмечены «(Пустые)» и февраль: пустая проходит, январская дата — нет
+    expect(passesFilter({dates: [{y: 2025, m: 2}], values: ['']}, '', null)).toBe(true)
+    expect(passesFilter({dates: [{y: 2025, m: 2}], values: ['']}, '02.01.2025', 45658)).toBe(false)
+    expect(passesFilter({color: {kind: 'fill', color: '#ffff00'}}, '', 1, {style: {fill: '#FFFF00', font: '#000000'}})).toBe(true)
+    expect(passesFilter({color: {kind: 'fill', color: 'none'}}, '', 1, {style: {fill: 'none', font: '#000000'}})).toBe(true)
+  })
+
+  it('filterColumn в файле и обратно', async () => {
+    const {filterColumnXml, parseFilterColumn} = await import('@core/format/filter')
+    const cases = [
+      {top10: {top: false, percent: true, count: 15}},
+      {dynamic: 'aboveAverage' as const},
+      {values: ['Юг', ''], dates: [{y: 2024}, {y: 2025, m: 3}, {y: 2025, m: 4, d: 9}]}
+    ]
+    for (const f of cases) {
+      const x = filterColumnXml(2, f)
+      expect(parseFilterColumn(x)).toEqual(f)
+    }
+    const col = filterColumnXml(0, {color: {kind: 'font', color: '#FF0000'}}, 7)
+    expect(col).toBe('<filterColumn colId="0"><colorFilter dxfId="7" cellColor="0"/></filterColumn>')
+    expect(parseFilterColumn(col, (id, kind) => (id === 7 && kind === 'font' ? '#FF0000' : undefined))).toEqual({color: {kind: 'font', color: '#FF0000'}})
+  })
+})
+
+describe('спарклайны', () => {
+  it('раскладка: по строке данных на ячейку, проверка размеров', async () => {
+    const {sparklineCells, sparklineFits} = await import('@core/chart/sparkline')
+    const g = {id: 's', type: 'line' as const, location: {r1: 1, c1: 6, r2: 3, c2: 6}, source: {range: {r1: 1, c1: 1, r2: 3, c2: 4}}, color: '#000000'}
+    expect(sparklineCells(g).map(x => [x.r, x.c, x.data])).toEqual([
+      [1, 6, {r1: 1, c1: 1, r2: 1, c2: 4}], [2, 6, {r1: 2, c1: 1, r2: 2, c2: 4}], [3, 6, {r1: 3, c1: 1, r2: 3, c2: 4}]
+    ])
+    expect(sparklineFits({r1: 0, c1: 5, r2: 2, c2: 5}, {r1: 0, c1: 0, r2: 2, c2: 3})).toBe(true)
+    expect(sparklineFits({r1: 0, c1: 5, r2: 3, c2: 5}, {r1: 0, c1: 0, r2: 2, c2: 2})).toBe(false)
+    expect(sparklineFits({r1: 0, c1: 5, r2: 1, c2: 6}, {r1: 0, c1: 0, r2: 1, c2: 1})).toBe(false)
+  })
+
+  it('SVG: линия с разрывом на пустом, столбцы с отрицательными, выигрыш/проигрыш', async () => {
+    const {sparklineSvg} = await import('@core/chart/sparkline')
+    expect(count(sparklineSvg({type: 'line', color: '#111111'}, [1, 2, null, 4, 5]), 'polyline')).toBe(2)
+    const col = sparklineSvg({type: 'column', color: '#111111', negativeColor: '#D00000'}, [3, -2, 5])
+    expect(count(col, 'rect')).toBe(3)
+    expect(col).toContain('#D00000')
+    expect(count(sparklineSvg({type: 'winloss', color: '#111111'}, [1, 0, -4]), 'rect')).toBe(2)
+    expect(sparklineSvg({type: 'line', color: '#000'}, [null, null])).toBe('')
+  })
+})

@@ -41,9 +41,15 @@ core is strict TypeScript, the UI runs on a small custom framework, and Vite bui
 - **Status bar** shows average, count, min, max and sum of the selection, plus 50–200 %
   zoom.
 - **Undo / redo** for every change.
-- **Charts** with a built-in SVG renderer (column, line, pie), built from the selection or
-  the current region. Several series work like in Excel: each column (or row) is a series
-  and the header gives its name; column charts group the bars and show a legend.
+- **Charts** with a built-in SVG renderer: column, line, pie, **area, scatter and
+  doughnut**, built from the selection or the current region. Several series work like in
+  Excel: each column (or row) is a series and the header gives its name; column charts
+  group the bars and show a legend. The scale handles negative values (bars below zero)
+  with round tick steps, and any series can go on a **secondary axis** (on a column chart
+  it becomes a line, i.e. a combo chart). The card menu (⋮ or right-click) changes the
+  type, the secondary-axis series and the title.
+
+![Chart menu and the Trend/Columns sparklines](docs/charts.png)
 
 ### Data: filter, validation, conditional formatting, notes
 
@@ -58,11 +64,16 @@ core is strict TypeScript, the UI runs on a small custom framework, and Vite bui
   traffic lights, signs, symbols, flags, ratings and quarters, with percent, percentile or
   number thresholds, reverse order and “show icon only”), and formula rules
   (`=$B2>100`, references relative to the top-left cell). Rules stack by priority like in
-  Excel; “Clear formats” removes them too.
+  Excel; “Clear formats” removes them too. The **Rules Manager** (Manage Rules) lists the
+  rules for the selection or the whole sheet with a description and a format sample, and
+  lets you reorder them (higher wins), change “Applies to” ranges, edit or delete a rule,
+  and create a new one of any type.
 - **AutoFilter** (`Ctrl+Shift+L`): header buttons and a popup with sorting, search and
   value check boxes (blanks included), **number and text filters** (greater than, between,
   begins with, contains, `?` and `*` wildcards, two conditions joined by And/Or in the
-  Custom AutoFilter dialog), across several columns. Filtered rows are hidden,
+  Custom AutoFilter dialog), **Top 10** (top/bottom N items or N %), **above and below
+  average**, **filter by color** (fill or font, conditional formatting included), **dates
+  as a year → month → day tree**, across several columns. Filtered rows are hidden,
   their row numbers turn blue, and the status bar and copying only use visible cells.
 - **Data validation:** list (comma-separated values or a range), whole number, decimal,
   date, time, text length, and custom formula, with between, greater than and the other
@@ -74,14 +85,33 @@ core is strict TypeScript, the UI runs on a small custom framework, and Vite bui
 
 ![Data validation drop-down list](docs/validation.png)
 
+![Conditional Formatting Rules Manager](docs/cf-manager.png)
+
+### PivotTables and sparklines
+
+![PivotTable with subtotals](docs/pivot.png)
+
+- **PivotTables** (Insert → PivotTable): the source is a table object, the filter range
+  or the current region; up to three row fields, a column field, up to three values (sum,
+  count, average, max, min) and a report filter. The layout is tabular like in Excel:
+  subtotals for the outer field, grand totals for rows and columns, value formats taken
+  from the source field, and auto-fitted columns. The result is written into cells, so
+  formulas can refer to it. Right-click the PivotTable for Refresh, Edit fields and Delete;
+  Data → Refresh recalculates every PivotTable in the workbook. Inserting or deleting rows
+  moves the PivotTable and its source, and renaming the source sheet updates the link.
+- **Sparklines** (Insert → Sparklines): line, column and win/loss. Each location cell gets
+  its own row or column of data (data can be on another sheet), with markers, high/low
+  highlighting and a separate color for negative columns. The default location is the
+  first free column to the right.
+
 ### Ribbon
 
 | Tab | Contents |
 | --- | -------- |
 | **Home** | clipboard and format painter; font, size, bold/italic/underline/strike, font and fill color (Excel theme palette); 9 border modes; horizontal and vertical alignment, wrap text, merge & center; number formats, currency, percent, thousands, ± decimals, custom format; **conditional formatting**, format as table; insert and delete cells; AutoSum (sum, average, count, max, min), clear, sort, find, fill |
-| **Insert** | format as table, column, line and pie charts, insert function, today's date |
+| **Insert** | format as table, column, line, pie, area, scatter and doughnut charts, **sparklines**, **PivotTable**, insert function, today's date |
 | **Formulas** | insert function, AutoSum, **define name**, **Name Manager** |
-| **Data** | sort, **filter** (clear, reapply), **data validation**, find and replace, fill down and right, open and save files |
+| **Data** | **refresh PivotTables**, sort, **filter** (clear, reapply), **data validation**, find and replace, fill down and right, open and save files |
 | **Review** | new, edit and delete notes |
 | **View** | freeze panes, gridlines, zoom |
 
@@ -153,7 +183,9 @@ the selected language.
   column widths, row heights, merges and **freeze panes**, plus **named ranges**, **dynamic
   arrays** (`A1#`, `@`), **conditional formatting**, **data validation** (including lists
   from other sheets), **notes**, **AutoFilter with its criteria**, **hidden rows and
-  columns**, and **charts** (type, title, every series and position).
+  columns**, **charts** (type, title, every series, secondary axis and position),
+  **sparklines** and **PivotTables** (including ones made in Excel itself: their fields are
+  read from the definition, so they can be refreshed here).
 - **Formulas are verified:** after import, the workbook is recalculated and compared with
   the results Excel cached in the file. A formula that computes differently, or that uses
   an unsupported function, is replaced by the cached value, and you get a warning.
@@ -166,9 +198,12 @@ the selected language.
   and frozen panes, and bakes table-object styling into cell styles. What ExcelJS can't do
   is written straight into the package: workbook names, dynamic-array metadata (Excel sees
   a real spill, not a legacy array formula), AutoFilter criteria (value lists and
-  conditions), the x14 data bar extension (axis and red negative bars) and multi-series
-  **DrawingML charts** (column, line and pie, which become regular editable Excel charts
-  linked to the cells). `LET`/`LAMBDA` are written in file form
+  conditions), the x14 data bar extension (axis and red negative bars), **sparklines** (x14),
+  **real PivotTables** (a cache with `refreshOnLoad` plus the PivotTable layout, so Excel
+  opens a live PivotTable and gets our layout when it refreshes), **filters** by color (with
+  their own dxf styles), Top 10, above/below average and date groups, and **DrawingML
+  charts** of all six types with several series and a secondary axis (regular editable
+  Excel charts linked to the cells). `LET`/`LAMBDA` are written in file form
   (`_xlfn.LAMBDA(_xlpm.x,…)`) and icon sets as standard `iconSet` rules.
   Exported files were verified by opening them in Microsoft Excel and importing them back
   after Excel re-saved them.
@@ -208,20 +243,22 @@ On the home page, **Demo workbook** creates a sample that shows the features.
 
 ## Tests
 
-The project has 189 Vitest tests. They cover the formula engine (functions, arrays,
+The project has 204 Vitest tests. They cover the formula engine (functions, arrays,
 spilling, lifting scalar functions over arrays, `LET`/`LAMBDA` and helper functions, `A1#`, `@`, names, cross-sheet references, dates, cycles, performance),
 reference rewriting on insert/delete and sheet rename, number formats, conditional
 formatting (icon sets, negative data bars), data validation, AutoFilter (conditions,
-wildcards, And/Or), multi-series charts, `.xlsx` round trips with every Excel feature and
+wildcards, And/Or, Top 10, average, dates, color), charts (scale, new types, secondary
+axis), sparklines, PivotTables (totals, filter, refresh), `.xlsx` round trips with every Excel feature and
 charts, a fixture saved by real Excel, CSV, theme colors, sheet operations, AutoFill and
 sorting, undo/redo, charts, and translation completeness.
 
 ## Limitations
 
-- Three chart types: column, line and pie. Negative values are drawn as zero and there is
-  no secondary axis; scatter, area and doughnut charts from files open as the closest type.
-- Conditional formatting rules can be added and cleared, but there is no Manage Rules
-  dialog for editing or reordering existing rules.
-- AutoFilter has no filtering by color, no Top 10 and no grouping of dates by year and
-  month.
-- No PivotTables, sparklines or threaded comments (notes are supported).
+- **No threaded comments, on purpose.** They exist for conversations between several
+  authors, and this is a single-user offline workbook without accounts. Notes cover cell
+  annotations; threaded comments from Excel files open as notes.
+- PivotTables: one column field, tabular layout only (no compact form), no Show Values As
+  (% of total and so on) and no date grouping. A PivotTable with a report filter is saved to
+  the file as values, not as a live PivotTable.
+- Six chart types, no stacked or horizontal bar charts; such charts from files open as the
+  closest type.

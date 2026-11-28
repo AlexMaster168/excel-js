@@ -118,14 +118,21 @@ function insertTab() {
     group(t('rb.charts'),
         btn('chart', 'bar_chart', t('chart.bar'), {arg: 'bar', big: true, label: t('chart.barShort')}) +
         btn('chart', 'show_chart', t('chart.line'), {arg: 'line', big: true, label: t('chart.lineShort')}) +
-        btn('chart', 'pie_chart', t('chart.pie'), {arg: 'pie', big: true, label: t('chart.pieShort')})) +
+        btn('chart', 'pie_chart', t('chart.pie'), {arg: 'pie', big: true, label: t('chart.pieShort')}) +
+        btn('chartMore', 'insights', t('chart.more'), {big: true, label: t('chart.moreShort')})) +
+    group(t('spark.group'),
+        btn('sparkline', 'show_chart', t('spark.line'), {arg: 'line', big: true, label: t('spark.lineShort')}) +
+        btn('sparkline', 'bar_chart', t('spark.column'), {arg: 'column', big: true, label: t('spark.columnShort')}) +
+        btn('sparkline', 'stacked_bar_chart', t('spark.winloss'), {arg: 'winloss', big: true, label: t('spark.winlossShort')})) +
+    group(t('pivot.group'), btn('pivot', 'pivot_table_chart', t('pivot.insert'), {big: true, label: t('pivot.short')})) +
     group(t('rb.functions'),
         btn('insertFunction', 'functions', t('formula.insertFunction'), {big: true, label: t('rb.function')}) +
         btn('now', 'today', t('rb.insertDate') + ' (Ctrl+;)', {big: true, label: t('rb.date')}))
 }
 
 function dataTab() {
-  return group(t('rb.sortFilter'),
+  return group(t('pivot.group'), btn('refreshPivots', 'refresh', t('pivot.refreshAll'), {big: true, label: t('pivot.refreshShort')})) +
+    group(t('rb.sortFilter'),
       btn('sort', 'arrow_upward', t('menu.sortAsc'), {arg: true, big: true, label: 'A→Z'}) +
       btn('sort', 'arrow_downward', t('menu.sortDesc'), {arg: false, big: true, label: 'Z→A'}) +
       btn('filter', 'filter_alt', t('rb.filter') + ' (Ctrl+Shift+L)', {big: true, label: t('rb.filterShort'), toggle: 'filter'}) +
@@ -228,6 +235,8 @@ function cfMenuItems(emit) {
     ]},
     {divider: true},
     {label: t('cf.k.formula') + '…', icon: 'functions', onClick: cf('formula')},
+    {divider: true},
+    {label: t('cf.manage') + '…', icon: 'rule', onClick: () => emit('cfManage')},
     {divider: true},
     {label: t('cf.clearSel'), icon: 'format_clear', onClick: () => emit('cfClear', 'selection')},
     {label: t('cf.clearSheet'), icon: 'delete_sweep', onClick: () => emit('cfClear', 'sheet')}
@@ -420,6 +429,13 @@ export class Toolbar extends ExcelComponent {
         this.menuAt(el, [
           {label: t('menu.deleteRows', {n: ''}).trim(), danger: true, onClick: () => this.emit('deleteRows')},
           {label: t('menu.deleteCols', {n: ''}).trim(), danger: true, onClick: () => this.emit('deleteCols')}
+        ])
+        return
+      case 'chartMore':
+        this.menuAt(el, [
+          {label: escapeHtml(t('chart.area')), icon: 'area_chart', onClick: () => this.emit('chart', 'area')},
+          {label: escapeHtml(t('chart.scatter')), icon: 'scatter_plot', onClick: () => this.emit('chart', 'scatter')},
+          {label: escapeHtml(t('chart.doughnut')), icon: 'donut_large', onClick: () => this.emit('chart', 'doughnut')}
         ])
         return
       case 'cfMenu':

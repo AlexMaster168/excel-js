@@ -40,6 +40,11 @@ import {
   SET_VALIDATION,
   ADD_COND_FORMAT,
   CLEAR_COND_FORMATS,
+  SET_COND_FORMATS,
+  SET_SPARKLINES,
+  UPSERT_PIVOT,
+  REMOVE_PIVOT,
+  UPDATE_CHART,
   SET_AUTOFILTER,
   APPLY_FILTER,
   HIDE_LINES
@@ -228,10 +233,21 @@ export function rootReducer(state: AppState, action: Action): AppState {
       if (!name || old === undefined || name === old) {
         return state
       }
+      const low = old.toLowerCase()
       const renamed = {
         ...state,
-        sheets: state.sheets.map((s, i) =>
-          i === action.data.index ? {...s, name} : s)
+        sheets: state.sheets.map((s, i) => {
+          const next = i === action.data.index ? {...s, name} : s
+          // спарклайны и сводные с данными на переименованном листе
+          const spark = next.sparklines?.some(g => g.source.sheet?.toLowerCase() === low)
+          const piv = next.pivots?.some(p => p.source.sheet.toLowerCase() === low)
+          if (!spark && !piv) return next
+          return {
+            ...next,
+            ...(spark ? {sparklines: next.sparklines!.map(g => (g.source.sheet?.toLowerCase() === low ? {...g, source: {...g.source, sheet: name}} : g))} : {}),
+            ...(piv ? {pivots: next.pivots!.map(p => (p.source.sheet.toLowerCase() === low ? {...p, source: {...p.source, sheet: name}} : p))} : {})
+          }
+        })
       }
       // ссылки Старое!A1 во всех формулах и именах -> Новое!A1
       return rewriteBook(renamed, raw => renameSheetInFormula(raw, old, name))
@@ -245,7 +261,12 @@ export function rootReducer(state: AppState, action: Action): AppState {
       const gone = state.sheets[idx]?.name
       const sheets = state.sheets.filter((_, i) => i !== idx)
       const activeSheet = Math.min(state.activeSheet, sheets.length - 1)
-      const next = {...state, sheets, activeSheet}
+      const lowGone = gone?.toLowerCase()
+      // спарклайны по данным удалённого листа исчезают
+      const cleaned = sheets.map(s => (s.sparklines?.some(g => g.source.sheet?.toLowerCase() === lowGone)
+        ? {...s, sparklines: s.sparklines.filter(g => g.source.sheet?.toLowerCase() !== lowGone)}
+        : s))
+      const next = {...state, sheets: cleaned, activeSheet}
       return gone === undefined ? next : rewriteBook(next, raw => dropSheetInFormula(raw, gone))
     }
     case DUPLICATE_SHEET: {
@@ -303,6 +324,72 @@ export function rootReducer(state: AppState, action: Action): AppState {
         ...s,
         charts: s.charts.filter(c => c.id !== action.data)
       }))
+    case UPDATE_CHART:
+      return updateActiveSheet(state, s => ({
+        ...s,
+        charts: s.charts.map(c => (c.id === action.data.id ? {...c, ...action.data.patch} : c))
+      }))
+    case SET_COND_FORMATS:
+      return updateActiveSheet(state, s => ({...s, condFormats: action.data}))
+    case UPSERT_PIVOT: {
+      const {sheet: idx, pivot, cells, styles, widths} = action.data
+      return {
+        ...state,
+        sheets: state.sheets.map((s, i) => {
+          if (i !== idx) return s
+          const old = (s.pivots || []).find(p => p.id === pivot.id)
+          const dataState = {...s.dataState}
+          const stylesState = {...s.stylesState}
+          // прошлый вывод сводной стираем целиком
+          if (old?.area) {
+            for (let r = old.area.r1; r <= old.area.r2; r++) {
+              for (let c = old.area.c1; c <= old.area.c2; c++) {
+                delete dataState[`${r}:${c}`]
+                delete stylesState[`${r}:${c}`]
+              }
+            }
+          }
+          Object.assign(dataState, cells)
+          Object.assign(stylesState, styles)
+          const area = pivot.area
+          const others = (s.pivots || []).filter(p => p.id !== pivot.id)
+          return {
+            ...s, dataState, stylesState,
+            // ширина столбцов по содержимому (только расширяем, как Excel при обновлении)
+            colState: widths
+              ? {...s.colState, ...Object.fromEntries(Object.entries(widths).map(([c, w]) => [c, Math.max(w, s.colState[+c] || 0)]))}
+              : s.colState,
+            pivots: [...others, pivot],
+            rowsCount: Math.max(s.rowsCount, area ? area.r2 + 2 : 0),
+            colsCount: Math.max(s.colsCount, area ? area.c2 + 2 : 0)
+          }
+        })
+      }
+    }
+    case REMOVE_PIVOT: {
+      const {sheet: idx, id} = action.data
+      return {
+        ...state,
+        sheets: state.sheets.map((s, i) => {
+          if (i !== idx) return s
+          const old = (s.pivots || []).find(p => p.id === id)
+          if (!old) return s
+          const dataState = {...s.dataState}
+          const stylesState = {...s.stylesState}
+          if (old.area) {
+            for (let r = old.area.r1; r <= old.area.r2; r++) {
+              for (let c = old.area.c1; c <= old.area.c2; c++) {
+                delete dataState[`${r}:${c}`]
+                delete stylesState[`${r}:${c}`]
+              }
+            }
+          }
+          return {...s, dataState, stylesState, pivots: (s.pivots || []).filter(p => p.id !== id)}
+        })
+      }
+    }
+    case SET_SPARKLINES:
+      return updateActiveSheet(state, s => ({...s, sparklines: action.data}))
     case MOVE_CHART:
       return updateActiveSheet(state, s => ({
         ...s,

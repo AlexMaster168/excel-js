@@ -103,6 +103,11 @@ export class SheetDisplay {
   }
 
   /** Всё, что нужно для показа ячейки. */
+  /** Действующий числовой формат ячейки (свой или выведенный из формулы). */
+  formatAt(sheet: number, row: number, col: number): string | undefined {
+    return this.fmtOf(sheet, row, col)
+  }
+
   cell(sheet: number, row: number, col: number): CellDisplay {
     const raw = this.sheets[sheet]?.dataState[`${row}:${col}`]
     const fmt = this.fmtOf(sheet, row, col)

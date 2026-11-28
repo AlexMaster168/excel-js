@@ -41,6 +41,11 @@ export const SET_COMMENT = 'SET_COMMENT'
 export const SET_VALIDATION = 'SET_VALIDATION'
 export const ADD_COND_FORMAT = 'ADD_COND_FORMAT'
 export const CLEAR_COND_FORMATS = 'CLEAR_COND_FORMATS'
+export const SET_COND_FORMATS = 'SET_COND_FORMATS'
+export const SET_SPARKLINES = 'SET_SPARKLINES'
+export const UPSERT_PIVOT = 'UPSERT_PIVOT'
+export const REMOVE_PIVOT = 'REMOVE_PIVOT'
+export const UPDATE_CHART = 'UPDATE_CHART'
 export const SET_AUTOFILTER = 'SET_AUTOFILTER'
 export const APPLY_FILTER = 'APPLY_FILTER'
 export const HIDE_LINES = 'HIDE_LINES'
@@ -100,7 +105,7 @@ export interface TableObject {
   range: CellRange
 }
 
-export type ChartType = 'bar' | 'line' | 'pie'
+export type ChartType = 'bar' | 'line' | 'pie' | 'area' | 'scatter' | 'doughnut'
 
 /** График-объект внутри листа, строится по диапазону. x/y — позиция карточки. */
 export interface ChartObject {
@@ -110,6 +115,47 @@ export interface ChartObject {
   range: CellRange
   x?: number
   y?: number
+  /** Индексы серий на вспомогательной оси (у гистограммы они рисуются линией). */
+  secondary?: number[]
+}
+
+/** Группа спарклайнов: графики в ячейках location по строкам/столбцам source. */
+export interface SparklineGroup {
+  id: string
+  type: 'line' | 'column' | 'winloss'
+  /** Ячейки со спарклайнами (одна строка или один столбец). */
+  location: CellRange
+  /** Данные; sheet — имя другого листа (не задано — этот лист). */
+  source: {sheet?: string; range: CellRange}
+  color: string
+  negativeColor?: string
+  /** Точки на линии. */
+  markers?: boolean
+  /** Выделить максимум и минимум. */
+  highLow?: boolean
+}
+
+export type PivotAgg = 'sum' | 'count' | 'average' | 'max' | 'min'
+
+/**
+ * Сводная таблица. Результат записывается в ячейки листа (на него можно ссылаться
+ * формулами), определение хранится, чтобы обновлять и менять поля.
+ */
+export interface PivotTable {
+  id: string
+  name: string
+  /** Источник с шапкой: имя листа и диапазон. */
+  source: {sheet: string; range: CellRange}
+  /** Левый верхний угол на листе сводной. */
+  at: {r: number; c: number}
+  /** Поля строк и столбцов — номера столбцов источника (0 — первый). */
+  rows: number[]
+  cols: number[]
+  values: Array<{field: number; agg: PivotAgg}>
+  /** Фильтр отчёта: оставить строки, где поле равно одному из значений. */
+  filters?: Array<{field: number; values: string[]}>
+  /** Область последнего вывода (очищается при обновлении). */
+  area?: CellRange
 }
 
 /** Именованный диапазон или константа книги («Диспетчер имён»). */
@@ -196,7 +242,15 @@ export interface FilterCondition {
  */
 export interface ColumnFilter {
   values?: string[]
+  /** Группы дат (год, год+месяц, день) — дерево дат в окне фильтра; вместе с values через ИЛИ. */
+  dates?: Array<{y: number; m?: number; d?: number}>
   custom?: {and: boolean; items: FilterCondition[]}
+  /** Первые/последние N элементов или N %. */
+  top10?: {top: boolean; percent: boolean; count: number}
+  /** Выше/ниже среднего. */
+  dynamic?: 'aboveAverage' | 'belowAverage'
+  /** По цвету заливки или шрифта ('none' — без заливки). */
+  color?: {kind: 'fill' | 'font'; color: string}
 }
 
 export interface AutoFilter {
@@ -219,6 +273,10 @@ export interface SheetState {
   rowTitles: Record<string, string>
   tables: TableObject[]
   charts: ChartObject[]
+  /** Спарклайны. */
+  sparklines?: SparklineGroup[]
+  /** Сводные таблицы на этом листе. */
+  pivots?: PivotTable[]
   /** Объединённые ячейки: левая-верхняя — главная, остальные скрыты. */
   merges: CellRange[]
   /** Закреплённые области: число строк сверху и столбцов слева. */
@@ -447,6 +505,11 @@ export type Action =
   | {type: typeof SET_VALIDATION; data: SetValidationData}
   | {type: typeof ADD_COND_FORMAT; data: {range: CellRange; rule: CFRule}}
   | {type: typeof CLEAR_COND_FORMATS; data: ClearCondFormatsData}
+  | {type: typeof SET_COND_FORMATS; data: ConditionalFormat[]}
+  | {type: typeof SET_SPARKLINES; data: SparklineGroup[]}
+  | {type: typeof UPSERT_PIVOT; data: {sheet: number; pivot: PivotTable; cells: Record<string, string>; styles: Record<string, CellStyles>; widths?: Record<number, number>}}
+  | {type: typeof REMOVE_PIVOT; data: {sheet: number; id: string}}
+  | {type: typeof UPDATE_CHART; data: {id: string; patch: Partial<Omit<ChartObject, 'id'>>}}
   | {type: typeof SET_AUTOFILTER; data: CellRange | null}
   | {type: typeof APPLY_FILTER; data: ApplyFilterData}
   | {type: typeof HIDE_LINES; data: HideLinesData}

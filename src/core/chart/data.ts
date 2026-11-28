@@ -113,5 +113,15 @@ export function chartDataFromRange(
   })
   const data: ChartData = {labels, values: series[0].values}
   if (series.length > 1) data.series = series
+  // подписи-числа — это X для точечной диаграммы
+  if (cat) {
+    const xs: number[] = []
+    for (let k = 0; k < n; k++) {
+      const v = read(lay.vertical ? first.r1 + k : cat.r1, lay.vertical ? cat.c1 : first.c1 + k).value
+      if (typeof v !== 'number' || !isFinite(v)) break
+      xs.push(v)
+    }
+    if (xs.length === n) data.xs = xs
+  }
   return data
 }

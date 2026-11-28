@@ -162,6 +162,26 @@ function shiftExtras(
         }
       : undefined
   }
+  if (sheet.sparklines) {
+    out.sparklines = sheet.sparklines.flatMap(g => {
+      const location = moveRange(g.location)
+      if (!location) return []
+      // данные на этом же листе сдвигаются вместе с ним
+      const range = g.source.sheet ? g.source.range : moveRange(g.source.range)
+      return range ? [{...g, location, source: {...g.source, range}}] : []
+    })
+  }
+  if (sheet.pivots) {
+    out.pivots = sheet.pivots.flatMap(p => {
+      const area = p.area ? moveRange(p.area) : null
+      const at = area ? {r: area.r1, c: area.c1} : p.at
+      // источник на этом же листе сдвигается вместе с ним
+      const own = p.source.sheet.toLowerCase() === sheet.name.toLowerCase()
+      const range = own ? moveRange(p.source.range) : p.source.range
+      if (p.area && !area) return []
+      return range ? [{...p, at, ...(area ? {area} : {}), source: {...p.source, range}}] : []
+    })
+  }
   if (axis === 'row' && sheet.hiddenRows) out.hiddenRows = shiftIndexMap(sheet.hiddenRows, shift)
   if (axis === 'col' && sheet.hiddenCols) out.hiddenCols = shiftIndexMap(sheet.hiddenCols, shift)
   return out

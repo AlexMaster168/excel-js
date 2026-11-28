@@ -1,7 +1,10 @@
 import {ExcelComponent} from '@core/ExcelComponent'
 import * as actions from '@/redux/actions'
 import {ADD_SIZE, HEADER_HEIGHT, ROW_HEAD_WIDTH, sheetGeometry} from './geometry'
-import {cellCss, mergeIndex, renderGrid} from './render'
+import {CHART_KEYS, cellCss, mergeIndex, renderGrid} from './render'
+import {chartDataFromRange} from '@core/chart/data'
+import {sparklineCells, sparklineFits, sparklineSvg} from '@core/chart/sparkline'
+import {buildPivot, pivotFields, pivotOutput} from '@core/pivot'
 import {SheetDisplay} from '@core/format/display'
 import {colToLetters, lettersToCol} from '@core/formula'
 import {translateFormula} from '@core/formula/refShift'
@@ -10,19 +13,20 @@ import {currentRegion, guessHeader} from '@/redux/rangeOps'
 import {showContextMenu, closeContextMenu} from '@/components/context-menu/contextMenu'
 import {promptDialog} from '@/components/dialog/promptDialog'
 import {openFindDialog} from '@/components/dialog/findDialog'
-import {changeDecimals, isGeneral} from '@core/format/numfmt'
+import {changeDecimals, formatNumber, isGeneral} from '@core/format/numfmt'
 import {escapeHtml} from '@core/utils'
 import {t} from '@/i18n'
 import {assistKeydown, hideAssist, setAssistNames, updateAssist} from '@/components/formula/assist'
 import {CondFormatter} from '@core/format/condFormat'
 import {checkValue, findValidation, listItems} from '@core/format/validation'
-import {columnValues, hiddenByFilter, isFilterActive, passesFilter} from '@core/format/filter'
+import {columnValues, hiddenByFilter, isFilterActive} from '@core/format/filter'
 import {compareValues} from '@core/formula/values'
 import {quoteSheetName} from '@core/formula/refShift'
 import {isValidName} from '@/redux/rootReducer'
 import {choiceDialog} from '@/components/dialog/promptDialog'
 import {
-  cfRuleDialog, customFilterDialog, defineNameDialog, filterMenuOps, iconSetDialog, nameManagerDialog, noteDialog, validationDialog
+  cfKindDialog, cfManagerDialog, cfRuleDialog, customFilterDialog, defineNameDialog, describeRule, filterMenuOps,
+  iconSetDialog, nameManagerDialog, noteDialog, pivotDialog, sparklineDialog, top10Dialog, validationDialog
 } from '@/components/dialog/featureDialogs'
 import {closeFilterPopup, openFilterPopup} from './filterPopup'
 import {toast} from '@/components/dialog/toast'
@@ -44,6 +48,10 @@ function rangeText(g) {
   return g.r1 === g.r2 && g.c1 === g.c2
     ? refText(g.r1, g.c1)
     : `${refText(g.r1, g.c1)}:${refText(g.r2, g.c2)}`
+}
+
+function intersectsRange(a, b) {
+  return a.r1 <= b.r2 && a.r2 >= b.r1 && a.c1 <= b.c2 && a.c2 >= b.c1
 }
 
 function parseId(id) {
@@ -159,10 +167,229 @@ export class Table extends ExcelComponent {
       this._namesRef = s.names
       this.display = new SheetDisplay(s.sheets, undefined, s.names)
       this.cf = new CondFormatter(this.sheet, this.sheetIndex, this.display)
+      this.sparks = this.buildSparks()
       this.geo = sheetGeometry(this.sheet)
       this.merges = mergeIndex(this.sheet)
       setAssistNames(s.names || [])
     }
+  }
+
+  /** Спарклайны листа: "r:c" -> SVG (значения считаются по данным, в том числе с других листов). */
+  buildSparks() {
+    const groups = this.sheet.sparklines || []
+    if (!groups.length) return null
+    const map = new Map()
+    for (const g of groups) {
+      const src = g.source.sheet
+        ? this.state.sheets.findIndex(s => s.name.toLowerCase() === g.source.sheet.toLowerCase())
+        : this.sheetIndex
+      if (src < 0) continue
+      for (const cell of sparklineCells(g)) {
+        const values = []
+        const d = cell.data
+        for (let r = d.r1; r <= d.r2; r++) {
+          for (let c = d.c1; c <= d.c2; c++) {
+            const v = this.display.cell(src, r, c).value
+            values.push(typeof v === 'number' && isFinite(v) ? v : null)
+          }
+        }
+        map.set(`${cell.r}:${cell.c}`, sparklineSvg(g, values))
+      }
+    }
+    return map
+  }
+
+  // ---------------- сводные таблицы ----------------
+
+  pivotAt(r, c) {
+    return (this.sheet.pivots || []).find(p => p.area && r >= p.area.r1 && r <= p.area.r2 && c >= p.area.c1 && c <= p.area.c2)
+  }
+
+  /** Вывод сводной по текущим данным книги: {cells, styles, area} или null (нет листа-источника). */
+  computePivot(pivot) {
+    const display = new SheetDisplay(this.state.sheets, undefined, this.state.names)
+    const src = this.state.sheets.findIndex(s => s.name.toLowerCase() === pivot.source.sheet.toLowerCase())
+    if (src < 0) return null
+    const read = (r, c) => display.cell(src, r, c)
+    const grid = buildPivot(pivot, read, {
+      total: t('pivot.total'), grand: t('pivot.grand'), blank: t('pivot.blank'), values: t('pivot.valuesCaption'),
+      caption: (agg, field) => t('pivot.agg.' + agg, {field})
+    })
+    const g = pivot.source.range
+    const values = pivot.values.filter(v => v.field <= g.c2 - g.c1)
+    // формат значений — как у поля источника (у количества — общий)
+    const numFmt = vi => {
+      const v = values[vi]
+      if (!v || v.agg === 'count') return undefined
+      return display.formatAt(src, g.r1 + 1, g.c1 + v.field)
+    }
+    return pivotOutput(grid, pivot.at, numFmt)
+  }
+
+  /** Уникальные значения поля источника (для фильтра отчёта). */
+  pivotValues(sheetIdx, range, field) {
+    const set = new Set()
+    for (let r = range.r1 + 1; r <= range.r2; r++) set.add(this.display.cell(sheetIdx, r, range.c1 + field).text)
+    return [...set].sort((a, b) => (a === '' ? 1 : b === '' ? -1 : a.localeCompare(b, undefined, {numeric: true})))
+  }
+
+  async insertPivot() {
+    let g = this.range
+    if (g.r1 === g.r2 && g.c1 === g.c2) {
+      // как в Excel: внутри таблицы-объекта — вся таблица, иначе диапазон фильтра или текущая область
+      const {r1: r, c1: c} = g
+      const inside = x => x && r >= x.r1 && r <= x.r2 && c >= x.c1 && c <= x.c2
+      const tb = (this.sheet.tables || []).find(x => inside(x.range))
+      const af = this.sheet.autoFilter
+      g = tb ? tb.range : inside(af && af.range) ? af.range : currentRegion(this.sheet, r, c)
+    }
+    if (g.r1 === g.r2) {
+      toast(t('pivot.needData'))
+      return
+    }
+    const sheetIdx = this.sheetIndex
+    const sheetName = this.sheet.name
+    const fields = pivotFields(g, (r, c) => this.display.cell(sheetIdx, r, c))
+    const res = await pivotDialog({
+      fields,
+      source: absRef(sheetName, g),
+      valuesOf: f => this.pivotValues(sheetIdx, g, f)
+    })
+    this.focus()
+    if (!res) return
+    const src = parseAbsRef(res.source) || {sheet: sheetName, range: g}
+    let at = {r: 2, c: 0}
+    let target = sheetIdx
+    if (res.dest === 'here') {
+      const m = /^\$?([A-Za-z]{1,3})\$?(\d+)$/.exec(res.at.trim())
+      at = m ? {r: +m[2] - 1, c: lettersToCol(m[1])} : {r: src.range.r1, c: src.range.c2 + 2}
+    }
+    const count = this.state.sheets.reduce((n, s) => n + (s.pivots || []).length, 0) + 1
+    const pivot = {
+      id: actions.genId('pvt'), name: `${t('pivot.short')}${count}`,
+      source: src, at, rows: res.rows, cols: res.cols, values: res.values,
+      ...(res.filters.length ? {filters: res.filters} : {})
+    }
+    if (res.dest === 'new') {
+      this.$dispatch(actions.addSheet(t('pivot.sheetName')))
+      target = this.state.activeSheet
+    }
+    this.placePivot(target, pivot)
+  }
+
+  placePivot(sheetIdx, pivot) {
+    const out = this.computePivot(pivot)
+    if (!out) {
+      toast(t('pivot.noSource', {name: pivot.source.sheet}))
+      return
+    }
+    // ширина по самому длинному тексту в столбце (≈7px на символ, жирный шире)
+    const widths = {}
+    for (const [id, raw] of Object.entries(out.cells)) {
+      const c = Number(id.split(':')[1])
+      const st = out.styles[id]
+      const shown = typeof raw === 'string' && /^-?\d/.test(raw) && st && st.numFmt
+        ? formatNumber(Number(raw), st.numFmt).text
+        : String(raw).replace(/^'/, '')
+      const w = Math.min(320, Math.max(64, Math.round(shown.length * (st && st.fontWeight ? 7.6 : 7) + 18)))
+      if (!widths[c] || widths[c] < w) widths[c] = w
+    }
+    this.$dispatch(actions.upsertPivot(sheetIdx, {...pivot, area: out.area}, out.cells, out.styles, widths))
+  }
+
+  /** Обновить одну сводную или все сводные книги. */
+  refreshPivots(only) {
+    let n = 0
+    this.state.sheets.forEach((s, i) => {
+      for (const p of s.pivots || []) {
+        if (only && p.id !== only.id) continue
+        this.placePivot(i, p)
+        n++
+      }
+    })
+    if (!only) toast(n ? t('pivot.refreshed', {n}) : t('pivot.noneToRefresh'))
+    this.focus()
+  }
+
+  async editPivot(pivot) {
+    const src = this.state.sheets.findIndex(s => s.name.toLowerCase() === pivot.source.sheet.toLowerCase())
+    if (src < 0) {
+      toast(t('pivot.noSource', {name: pivot.source.sheet}))
+      return
+    }
+    const g = pivot.source.range
+    const fields = pivotFields(g, (r, c) => this.display.cell(src, r, c))
+    const res = await pivotDialog({
+      fields, edit: true, def: pivot,
+      source: absRef(pivot.source.sheet, g),
+      valuesOf: f => this.pivotValues(src, g, f)
+    })
+    this.focus()
+    if (!res) return
+    const next = {...pivot, rows: res.rows, cols: res.cols, values: res.values}
+    if (res.filters.length) next.filters = res.filters
+    else delete next.filters
+    this.placePivot(this.sheetIndex, next)
+  }
+
+  /** Группа спарклайнов, в которую входит ячейка. */
+  sparkGroupAt(r, c) {
+    return (this.sheet.sparklines || []).find(g => r >= g.location.r1 && r <= g.location.r2 && c >= g.location.c1 && c <= g.location.c2)
+  }
+
+  /** Вставка спарклайнов: данные — выделение, места — столбец справа (или строка снизу). */
+  async insertSparklines(type) {
+    let g = this.range
+    if (g.r1 === g.r2 && g.c1 === g.c2) g = currentRegion(this.sheet, g.r1, g.c1)
+    const tall = g.r2 - g.r1 >= g.c2 - g.c1
+    // место — первый свободный столбец справа (или строка снизу), как подсказывает Excel
+    const free = (r1, c1, r2, c2) => {
+      for (let r = r1; r <= r2; r++) for (let c = c1; c <= c2; c++) if (this.display.cell(this.sheetIndex, r, c).text !== '') return false
+      return true
+    }
+    let loc
+    if (tall || g.r1 === g.r2) {
+      let c = g.c2 + 1
+      while (c < g.c2 + 60 && !free(g.r1, c, g.r2, c)) c++
+      loc = rect(g.r1, c, g.r2, c)
+    } else {
+      let r = g.r2 + 1
+      while (r < g.r2 + 60 && !free(r, g.c1, r, g.c2)) r++
+      loc = rect(r, g.c1, r, g.c2)
+    }
+    const res = await sparklineDialog({type, data: rangeText(g), location: rangeText(loc)})
+    this.focus()
+    if (!res) return
+    const parse = text => {
+      const m = /^(?:(?:'((?:[^']|'')+)'|([^'!]+))!)?\$?([A-Za-z]{1,3})\$?(\d+)(?::\$?([A-Za-z]{1,3})\$?(\d+))?$/.exec(String(text).trim())
+      if (!m) return null
+      const r1 = +m[4] - 1
+      const c1 = lettersToCol(m[3])
+      const sheet = m[1] !== undefined ? m[1].replace(/''/g, "'") : m[2]
+      return {sheet, range: rect(r1, c1, m[6] ? +m[6] - 1 : r1, m[5] ? lettersToCol(m[5]) : c1)}
+    }
+    const src = parse(res.data)
+    const at = parse(res.location)
+    if (!src || !at || at.sheet || !sparklineFits(at.range, src.range)) {
+      toast(t('spark.bad'))
+      return
+    }
+    const sameSheet = !src.sheet || src.sheet.toLowerCase() === this.sheet.name.toLowerCase()
+    const group = {
+      id: actions.genId('spk'), type, location: at.range,
+      source: sameSheet ? {range: src.range} : {sheet: src.sheet, range: src.range},
+      color: res.color, negativeColor: '#D00000',
+      ...(res.markers ? {markers: true} : {}), ...(res.highLow ? {highLow: true} : {})
+    }
+    // новые спарклайны заменяют старые в тех же ячейках
+    const keep = (this.sheet.sparklines || []).filter(x => !intersectsRange(x.location, at.range))
+    this.$dispatch(actions.setSparklines([...keep, group]))
+  }
+
+  clearSparklines() {
+    const hit = this.sparkGroupAt(this.sel.ar, this.sel.ac)
+    if (hit) this.$dispatch(actions.setSparklines((this.sheet.sparklines || []).filter(x => x !== hit)))
+    this.focus()
   }
 
   /** Скрыта ли строка/столбец. */
@@ -341,6 +568,7 @@ export class Table extends ExcelComponent {
       merges: this.merges,
       tables: sheet.tables || [],
       cf: this.cf,
+      sparks: this.sparks,
       filter: sheet.autoFilter
         ? {...sheet.autoFilter, active: Object.keys(sheet.autoFilter.columns || {}).length > 0}
         : null,
@@ -876,49 +1104,90 @@ export class Table extends ExcelComponent {
 
   // ---------------- автофильтр ----------------
 
+  /** Цвета ячейки для фильтра по цвету: заливка и шрифт с учётом условного форматирования. */
+  cellColors(r, c) {
+    const st = this.sheet.stylesState[`${r}:${c}`] || {}
+    const cf = this.cf && this.cf.active ? this.cf.cell(r, c) : null
+    const norm = (v, def) => (v ? String(v).toUpperCase() : def)
+    return {
+      fill: norm((cf && cf.style && cf.style.backgroundColor) || st.backgroundColor, 'none'),
+      font: norm((cf && cf.style && cf.style.color) || st.color, '#000000')
+    }
+  }
+
   openFilter(col, btn) {
     const af = this.sheet.autoFilter
     if (!af) return
-    const values = columnValues(this.display, this.sheetIndex, af.range, col)
+    const g = af.range
+    const values = columnValues(this.display, this.sheetIndex, g, col)
     const cur = af.columns[col]
-    const head = this.display.cell(this.sheetIndex, af.range.r1, col).text || colToLetters(col)
-    // тип столбца — по большинству значений: числа/даты или текст
-    const nums = values.filter(v => v.num !== null).reduce((s, v) => s + v.count, 0)
-    const texts = values.filter(v => v.num === null && v.text !== '').reduce((s, v) => s + v.count, 0)
-    const kind = nums > texts ? 'number' : 'text'
-    const custom = cur && cur.custom && cur.custom.items.length ? cur.custom : null
+    const head = this.display.cell(this.sheetIndex, g.r1, col).text || colToLetters(col)
+    // тип столбца — по большинству значений: даты, числа или текст
+    const count = pred => values.filter(pred).reduce((s, v) => s + v.count, 0)
+    const dates = count(v => !!v.date)
+    const nums = count(v => v.num !== null)
+    const texts = count(v => v.num === null && v.text !== '')
+    const kind = dates > texts && dates >= nums / 2 ? 'date' : nums > texts ? 'number' : 'text'
+    const ops = kind === 'text' ? filterMenuOps('text') : [...filterMenuOps('number'), 'top10', 'aboveAverage', 'belowAverage']
+    // цвета столбца для «Фильтра по цвету»
+    const fills = new Set()
+    const fonts = new Set()
+    for (let r = g.r1 + 1; r <= g.r2; r++) {
+      const cc = this.cellColors(r, col)
+      fills.add(cc.fill)
+      fonts.add(cc.font)
+    }
+    // отмечены значения строк, которые проходят текущий отбор столбца
+    let allowed = null
+    if (cur && cur.values && !cur.dates) allowed = new Set(cur.values)
+    else if (isFilterActive(cur)) {
+      const hidden = new Set(hiddenByFilter(this.display, this.sheetIndex, g, {[col]: cur}, (r, c) => this.cellColors(r, c)))
+      allowed = new Set()
+      for (let r = g.r1 + 1; r <= g.r2; r++) if (!hidden.has(r)) allowed.add(this.display.cell(this.sheetIndex, r, col).text)
+    }
+    const apply = f => {
+      const columns = {...this.sheet.autoFilter.columns}
+      if (f) columns[col] = f
+      else delete columns[col]
+      this.applyFilterColumns(columns)
+      this.focus()
+    }
     openFilterPopup(btn, {
       title: head,
       values,
       kind,
-      ops: filterMenuOps(kind),
-      custom: !!custom,
+      ops,
+      custom: !!(cur && (cur.custom || cur.top10 || cur.dynamic)),
       active: isFilterActive(cur),
-      // при отборе по условию отмечены значения, которые его проходят
-      allowed: custom
-        ? new Set(values.filter(v => passesFilter(cur, v.text, v.num !== null ? v.num : v.text)).map(v => v.text))
-        : cur && cur.values ? new Set(cur.values) : null,
+      allowed,
+      colors: {fill: [...fills], font: [...fonts]},
+      color: cur && cur.color ? cur.color : null,
+      onColor: color => apply({color}),
       onCustom: async op => {
-        const res = await customFilterDialog({title: head, kind, op: op || undefined, current: op ? null : custom})
-        if (res) {
-          const columns = {...this.sheet.autoFilter.columns, [col]: {custom: res}}
-          this.applyFilterColumns(columns)
+        if (op === 'aboveAverage' || op === 'belowAverage') return apply({dynamic: op})
+        if (op === 'top10') {
+          const res = await top10Dialog(cur && cur.top10)
+          if (res) apply({top10: res})
+          else this.focus()
+          return
         }
-        this.focus()
+        const custom = cur && cur.custom && cur.custom.items.length ? cur.custom : null
+        const res = await customFilterDialog({title: head, kind: kind === 'text' ? 'text' : 'number', op: op || undefined, current: op ? null : custom})
+        if (res) apply({custom: res})
+        else this.focus()
       },
       onSort: asc => {
-        const g = af.range
         const order = displayOrder(this.display, this.sheetIndex, g.r1 + 1, g.r2, col, asc)
         this.$dispatch(actions.sortRange({range: g, col, asc, header: true, order}))
         this.reapplyFilter()
         this.focus()
       },
-      onApply: list => {
-        const columns = {...af.columns}
-        if (list) columns[col] = {values: list}
-        else delete columns[col]
-        this.applyFilterColumns(columns)
-        this.focus()
+      onApply: (list, dateGroups) => {
+        if (!list && !dateGroups) return apply(null)
+        const f = {}
+        if (list && (list.length || !dateGroups || !dateGroups.length)) f.values = list
+        if (dateGroups && dateGroups.length) f.dates = dateGroups
+        apply(f)
       }
     })
   }
@@ -926,7 +1195,7 @@ export class Table extends ExcelComponent {
   applyFilterColumns(columns) {
     const af = this.sheet.autoFilter
     if (!af) return
-    const hidden = hiddenByFilter(this.display, this.sheetIndex, af.range, columns)
+    const hidden = hiddenByFilter(this.display, this.sheetIndex, af.range, columns, (r, c) => this.cellColors(r, c))
     this.$dispatch(actions.applyFilter({columns, hidden}))
     // активная ячейка не должна остаться в скрытой строке
     if (this.isHidden('row', this.sel.ar)) {
@@ -1011,6 +1280,91 @@ export class Table extends ExcelComponent {
       rule = await cfRuleDialog(kind, {a: kind === 'between' ? '' : sample})
     }
     if (rule) this.$dispatch(actions.addCondFormat(g, rule))
+    this.focus()
+  }
+
+  /** Правило по типу из «Создать правило» (диапазон — выделение). */
+  async newCfRule(kind) {
+    if (kind === 'iconSet') return iconSetDialog()
+    if (kind === 'dataBar' || kind === 'colorScale') return cfRuleDialog(kind)
+    const v = this.display.cell(this.sheetIndex, this.sel.ar, this.sel.ac)
+    const sample = typeof v.value === 'number' ? String(v.value) : v.text
+    return cfRuleDialog(kind, {a: ['between', 'formula', 'duplicate'].includes(kind) ? '' : sample})
+  }
+
+  /** Редактор существующего правила: Promise<rule|null>. */
+  editCfRule(rule) {
+    const style = rule.style
+    switch (rule.type) {
+      case 'cellIs':
+        return cfRuleDialog(rule.operator, {a: rule.formula1, b: rule.formula2, style})
+      case 'containsText':
+        return cfRuleDialog('text', {a: rule.text, style, rule, title: describeRule(rule)})
+      case 'top10': {
+        const kind = (rule.bottom ? 'bottom' : 'top') + (rule.percent ? 'Pct' : '')
+        return cfRuleDialog(kind, {a: String(rule.rank), style})
+      }
+      case 'duplicateValues':
+        return cfRuleDialog('duplicate', {mode: rule.unique ? 'uniq' : 'dup', style})
+      case 'expression':
+        return cfRuleDialog('formula', {a: rule.formula, style})
+      case 'aboveAverage':
+        return cfRuleDialog(rule.below ? 'belowAverage' : 'aboveAverage', {style})
+      case 'blanks':
+        return cfRuleDialog('blanks', {style, rule, title: describeRule(rule)})
+      case 'dataBar':
+        return cfRuleDialog('dataBar', {a: rule.color, b: rule.negativeColor})
+      case 'colorScale':
+        return cfRuleDialog('colorScale', {colors: rule.colors})
+      case 'iconSet':
+        return iconSetDialog(rule)
+      default:
+        return Promise.resolve(null)
+    }
+  }
+
+  /** «Управление правилами»: список, порядок, диапазоны, правка, удаление, создание. */
+  async manageCf() {
+    const g = this.range
+    const hits = r => r.r1 <= g.r2 && r.r2 >= g.r1 && r.c1 <= g.c2 && r.c2 >= g.c1
+    let list = this.sheet.condFormats || []
+    let scope = list.some(cf => hits(cf.range)) || !list.length ? 'selection' : 'sheet'
+    let focus
+    for (;;) {
+      const res = await cfManagerDialog({
+        rules: list, scope, focus,
+        inSel: cf => hits(cf.range),
+        rangeText,
+        parseRange: text => {
+          const m = /^\$?([A-Za-z]{1,3})\$?(\d+)(?::\$?([A-Za-z]{1,3})\$?(\d+))?$/.exec(String(text).trim())
+          if (!m) return null
+          const r1 = +m[2] - 1
+          const c1 = lettersToCol(m[1])
+          return rect(r1, c1, m[4] ? +m[4] - 1 : r1, m[3] ? lettersToCol(m[3]) : c1)
+        }
+      })
+      if (!res) break
+      list = res.list
+      scope = res.scope || scope
+      if (res.edit !== undefined) {
+        const rule = await this.editCfRule(list[res.edit].rule)
+        if (rule) list = list.map((cf, i) => (i === res.edit ? {...cf, rule} : cf))
+        focus = res.edit
+        continue
+      }
+      if (res.add) {
+        const kind = await cfKindDialog()
+        const rule = kind ? await this.newCfRule(kind) : null
+        if (rule) {
+          // новое правило — с наивысшим приоритетом, как в Excel
+          list = [{id: actions.genId('cf'), range: g, rule}, ...list]
+          focus = 0
+        }
+        continue
+      }
+      this.$dispatch(actions.setCondFormats(list))
+      break
+    }
     this.focus()
   }
 
@@ -1515,7 +1869,7 @@ export class Table extends ExcelComponent {
       return
     }
     const head = target.closest('[data-chart-head]')
-    if (head && !target.closest('.chart-card__close')) {
+    if (head && !target.closest('.chart-card__close') && !target.closest('.chart-card__menu')) {
       this.startChartDrag(head.closest('.chart-card'), event)
       return
     }
@@ -1806,6 +2160,10 @@ export class Table extends ExcelComponent {
       this.$dispatch(actions.tableGrow({axis: action === 'add-row' ? 'row' : 'col', count: action === 'add-row' ? 20 : 5}))
     } else if (action === 'remove-chart') {
       this.$dispatch(actions.removeChart(event.target.dataset.chart))
+    } else if (action === 'chart-menu') {
+      const el = event.target.closest('[data-action]')
+      const r = el.getBoundingClientRect()
+      this.chartMenu(el.dataset.chart, r.left, r.bottom + 2)
     } else if (action === 'select-all') {
       const s = this.sheet
       this.sel = {ar: 0, ac: 0, er: s.rowsCount - 1, ec: s.colsCount - 1}
@@ -1870,8 +2228,51 @@ export class Table extends ExcelComponent {
 
   // ---------------- контекстное меню ----------------
 
+  /** Меню графика: тип, серии на вспомогательной оси, название, удаление. */
+  chartMenu(id, x, y) {
+    const chart = (this.sheet.charts || []).find(c => c.id === id)
+    if (!chart) return
+    const read = (r, c) => this.display.cell(this.sheetIndex, r, c)
+    const data = chartDataFromRange(this.sheet, chart.range, read)
+    const series = data.series || []
+    const sec = new Set(chart.secondary || [])
+    const items = [
+      {header: t('chart.type')},
+      ...Object.entries(CHART_KEYS).map(([type, key]) => ({
+        label: escapeHtml(t(key)), checked: chart.type === type,
+        onClick: () => this.$dispatch(actions.updateChart(id, {type}))
+      }))
+    ]
+    if (series.length > 1 && ['bar', 'line', 'area'].includes(chart.type)) {
+      items.push({divider: true}, {header: t('chart.secondaryAxis')})
+      series.forEach((s, i) => items.push({
+        label: escapeHtml(s.name), checked: sec.has(i),
+        onClick: () => {
+          const next = new Set(sec)
+          if (next.has(i)) next.delete(i)
+          else next.add(i)
+          this.$dispatch(actions.updateChart(id, {secondary: [...next].sort((a, b) => a - b)}))
+        }
+      }))
+    }
+    items.push({divider: true},
+        {label: escapeHtml(t('chart.rename')) + '…', icon: 'title', onClick: async () => {
+          const title = await promptDialog(t('chart.rename'), chart.title || '')
+          if (title !== null) this.$dispatch(actions.updateChart(id, {title: title.trim()}))
+          this.focus()
+        }},
+        {label: escapeHtml(t('chart.remove')), icon: 'delete', danger: true, onClick: () => this.$dispatch(actions.removeChart(id))})
+    showContextMenu(x, y, items)
+  }
+
   onContextmenu(event) {
     const target = event.target
+    const card = target.closest('.chart-card')
+    if (card) {
+      event.preventDefault()
+      this.chartMenu(card.dataset.chart, event.clientX, event.clientY)
+      return
+    }
     const colH = target.closest('[data-col-header]')
     const rowH = target.closest('[data-row-header]')
     const cell = target.closest('.cell')
@@ -1934,6 +2335,20 @@ export class Table extends ExcelComponent {
         items.push({label: t('menu.merge'), icon: 'call_merge', onClick: () => this.command('merge')})
       }
       const note = (this.sheet.comments || {})[`${this.sel.ar}:${this.sel.ac}`]
+      const pv = this.pivotAt(this.sel.ar, this.sel.ac)
+      if (pv) {
+        items.push(
+            {label: t('pivot.refresh'), icon: 'refresh', onClick: () => this.refreshPivots(pv)},
+            {label: t('pivot.edit') + '…', icon: 'tune', onClick: () => this.editPivot(pv)},
+            {label: t('pivot.remove'), icon: 'delete', danger: true, onClick: () => {
+              this.$dispatch(actions.removePivot(this.sheetIndex, pv.id))
+              this.focus()
+            }},
+            {divider: true})
+      }
+      if (this.sparkGroupAt(this.sel.ar, this.sel.ac)) {
+        items.push({label: t('spark.clear'), icon: 'timeline', onClick: () => this.command('clearSparklines')})
+      }
       items.push(
           {label: t(note ? 'menu.editNote' : 'menu.addNote'), icon: 'sticky_note_2', hint: 'Shift+F2', onClick: () => this.command('note')},
           ...(note ? [{label: t('menu.deleteNote'), icon: 'speaker_notes_off', onClick: () => this.command('deleteNote')}] : []),
@@ -2391,6 +2806,18 @@ export class Table extends ExcelComponent {
       case 'fill':
         this.fillDirection(arg)
         break
+      case 'pivot':
+        this.insertPivot()
+        return
+      case 'refreshPivots':
+        this.refreshPivots()
+        return
+      case 'sparkline':
+        this.insertSparklines(arg)
+        return
+      case 'clearSparklines':
+        this.clearSparklines()
+        return
       case 'note':
         this.editNote()
         return
@@ -2418,6 +2845,9 @@ export class Table extends ExcelComponent {
       case 'cfClear':
         this.$dispatch(actions.clearCondFormats(arg === 'sheet' ? null : g))
         break
+      case 'cfManage':
+        this.manageCf()
+        return
       case 'defineName':
         this.defineName()
         return
